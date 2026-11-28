@@ -4,12 +4,15 @@
 //
 // usage: controller_itest <expect: ok|auth|cert> <remoteId> <serverIp> <user> <password>
 
+#include <arpa/inet.h>
 #include <chrono>
+#include <cerrno>
 #include <cstdio>
 #include <cstdlib>
 #include <string>
 #include <cstring>
 #include <grp.h>
+#include <netinet/in.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -19,6 +22,7 @@
 #include <vector>
 #include <spdlog/spdlog.h>
 
+#include "close_tcp_connections.h"
 #include "ikev2/ikev2_controller.h"
 
 static int g_failures = 0;
@@ -161,6 +165,47 @@ static Ikev2ServiceState pollState(Ikev2Controller &ctl, Ikev2ErrorCode &err)
     return state;
 }
 
+// A connected TCP pair to addr (client end, accepted end). Used by the Terminate Sockets scenario.
+static bool tcpPair(const char *addr, int &cli, int &acc)
+{
+    sockaddr_in sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sin_family = AF_INET;
+    inet_pton(AF_INET, addr, &sa.sin_addr);
+    socklen_t len = sizeof(sa);
+    const int srv = socket(AF_INET, SOCK_STREAM, 0);
+    cli = acc = -1;
+    if (srv < 0 || bind(srv, reinterpret_cast<sockaddr *>(&sa), sizeof(sa)) != 0 || listen(srv, 1) != 0 ||
+        getsockname(srv, reinterpret_cast<sockaddr *>(&sa), &len) != 0) {
+        return false;
+    }
+    cli = socket(AF_INET, SOCK_STREAM, 0);
+    const bool ok = cli >= 0 && connect(cli, reinterpret_cast<sockaddr *>(&sa), sizeof(sa)) == 0 &&
+                    (acc = accept(srv, nullptr, nullptr)) >= 0;
+    close(srv);
+    return ok;
+}
+
+// Whether a TCP pair still carries data both ways.
+static bool tcpAlive(int cli, int acc)
+{
+    char c = 'x';
+    return send(cli, &c, 1, MSG_NOSIGNAL) == 1 && recv(acc, &c, 1, 0) == 1 &&
+           send(acc, &c, 1, MSG_NOSIGNAL) == 1 && recv(cli, &c, 1, 0) == 1;
+}
+
+// Whether the kernel aborted the socket (Terminate Sockets): the application sees ECONNABORTED.
+static bool tcpAborted(int fd)
+{
+    int err = 0;
+    socklen_t len = sizeof(err);
+    getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &len);
+    char c = 'x';
+    const bool sendFails = send(fd, &c, 1, MSG_NOSIGNAL) < 0;
+    printf("socket %d: SO_ERROR=%d (%s), send %s\n", fd, err, strerror(err), sendFails ? "fails" : "works");
+    return sendFails && (err == ECONNABORTED || errno == ECONNABORTED || errno == EPIPE);
+}
+
 // Hostile and lifecycle scenarios. All of them check that no plaintext reaches the physical link.
 static int scenarioTest(const std::string &scenario, char **argv)
 {
@@ -281,6 +326,31 @@ static int scenarioTest(const std::string &scenario, char **argv)
         sh("nsenter -t $(cat /tmp/srv.pid) -n nft reset counters table netdev leak >/dev/null");
         VERIFY(sh("ping -c 2 -W 2 10.250.0.1"));
         std::this_thread::sleep_for(std::chrono::seconds(3));
+    } else if (scenario == "sockets") {
+        // Terminate Sockets: once the tunnel is up, connections opened before it are closed. A LAN
+        // connection (to the client's own link address, 10.99.0.2) is kept when LAN traffic is
+        // allowed and closed when it isn't; loopback connections are always kept.
+        int lanCli, lanAcc, loCli, loAcc;
+        VERIFY(tcpPair("10.99.0.2", lanCli, lanAcc));
+        VERIFY(tcpPair("127.0.0.1", loCli, loAcc));
+        CloseTcpConnections::Options opt;
+        opt.keepLocalSockets = true;
+        CloseTcpConnections::Result r = CloseTcpConnections::closeAllTcpConnections(opt);
+        VERIFY(!r.unsupported && r.failed == 0);
+        VERIFY(tcpAlive(lanCli, lanAcc));
+        VERIFY(tcpAlive(loCli, loAcc));
+        opt.keepLocalSockets = false;
+        r = CloseTcpConnections::closeAllTcpConnections(opt);
+        printf("terminate sockets: closed %d, kept %d, failed %d, unsupported %d\n", r.closed, r.kept, r.failed, r.unsupported);
+        VERIFY(!r.unsupported && r.failed == 0 && r.closed >= 2);
+        VERIFY(tcpAborted(lanCli));
+        VERIFY(tcpAborted(lanAcc));
+        VERIFY(tcpAlive(loCli, loAcc));
+        VERIFY(pollState(ctl, err) == kIkev2StateConnected);  // the tunnel itself is untouched
+        VERIFY(sh("ping -c 2 -W 2 10.250.0.1"));
+        for (int fd : {lanCli, lanAcc, loCli, loAcc}) {
+            close(fd);
+        }
     }
 
     // Plaintext to the tunnelled destinations never reached the wire, while the tunnel was up and while

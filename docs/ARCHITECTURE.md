@@ -1,6 +1,6 @@
 # Architecture
 
-This document describes how IKEv2 is added to the Linux app. The code itself lives in the patches in
+This document describes how IKEv2 and Terminate Sockets are added to the Linux app. The code itself lives in the patches in
 [`../patches`](../patches); file names below refer to the upstream source tree after the patches are applied.
 
 ## Overview
@@ -25,6 +25,7 @@ This document describes how IKEv2 is added to the Linux app. The code itself liv
 | Helper commands | `src/helper/common/helper_commands.h` | `startIkev2`, `stopIkev2`, `getIkev2Status`, `configureIkev2Network`, appended so existing command numbers don't change |
 | Controller | `src/helper/linux/ikev2/` | Generates the strongSwan configuration, runs `charon`, talks VICI, applies routes and DNS, cleans up |
 | VICI codec | `src/helper/linux/ikev2/` | A small, self-contained VICI encoder/decoder, so there is no `libvici` build dependency |
+| Terminate Sockets | `src/helper/linux/close_tcp_connections.*` | Closes pre-tunnel TCP connections when the tunnel comes up (all protocols) |
 | Tests | `tools/linux-ikev2-tests/` | Unit tests, and end-to-end leak and safety tests against a real strongSwan responder |
 
 ## Design decisions
@@ -52,6 +53,16 @@ carries IPv4 only.
 **Cleanup.** Routes, DNS, the `wsikev2` interface and kernel XFRM state are removed on disconnect, on a
 helper or `charon` crash, before another protocol starts, and when the package is removed. The charon
 log and VICI socket are readable by root only, and core dumps are disabled for the helper and charon.
+
+**Terminate Sockets.** When a connection is established (and after an IP rotation or pin), the engine asks
+the helper to close the TCP connections that were opened before the tunnel. The helper lists them with the
+kernel's sock_diag interface and closes them with `SOCK_DESTROY`, as `ss -K` does, so applications get
+`ECONNABORTED` and reconnect through the tunnel. Listening sockets, loopback connections, the app's own
+connections (the engine's API calls, OpenVPN over TCP and the proxies that carry the tunnel) are kept, and
+so are connections to LAN addresses when *Allow LAN traffic* is on. With app split tunneling, excluded apps
+keep their connections, and in inclusive mode only the included apps' connections are closed. The kernel
+needs `CONFIG_INET_DIAG_DESTROY`, which Ubuntu and Debian kernels have; without it the helper logs a warning
+and nothing is closed.
 
 **Updates.** The official in-app updater would replace this build with one that has no IKEv2, so it is
 disabled. The app shows where to get updates instead.

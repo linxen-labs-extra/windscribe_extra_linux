@@ -40,7 +40,7 @@ jobs:
       source: ${{ steps.pick.outputs.source }}
       build: ${{ steps.decide.outputs.build }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Pick the version to build
         id: pick
@@ -147,7 +147,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 340
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Free disk space (the build needs about 25 GB)
         run: |
@@ -160,7 +160,7 @@ jobs:
         run: sudo modprobe -a xfrm_interface xfrm_user esp4 veth nf_tables || true
 
       - name: Restore the library build cache
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             work/.dockerhome/.cache/vcpkg
@@ -177,7 +177,7 @@ jobs:
 
       - name: Keep the logs
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: logs-${{ needs.check.outputs.release }}
           path: |

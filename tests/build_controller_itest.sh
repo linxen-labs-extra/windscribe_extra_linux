@@ -10,7 +10,7 @@ g++ -std=c++17 -O1 -g -Wall -Wno-deprecated-declarations -Wno-cpp -Wno-unused-fu
   ${ITEST_DIR:-/w/itest}/controller_itest.cpp \
   $SRC/helper/linux/ikev2/ikev2_config.cpp $SRC/helper/linux/ikev2/ikev2_controller.cpp \
   $SRC/helper/linux/ikev2/vici_client.cpp $SRC/helper/linux/ikev2/vici_message.cpp \
-  $SRC/helper/linux/utils.cpp $SRC/helper/common/io_posix.cpp $SRC/helper/common/spawn_posix.cpp \
+  $SRC/helper/linux/utils.cpp $SRC/helper/linux/close_tcp_connections.cpp $SRC/helper/common/io_posix.cpp $SRC/helper/common/spawn_posix.cpp \
   $SRC/helper/common/validation_posix.cpp $SRC/client/client-common/types/ipaddress.cpp \
   -L$V/lib -lspdlog -lfmt -lskyr-url -lpthread -o ${OUT:-/w/testbin}/controller_itest
 echo BUILT

@@ -195,6 +195,7 @@ run charonkill charonkill test-001.example.com 10.99.0.1 testuser testpass
 run rekey  rekey  rekey-001.example.com   10.99.0.1 testuser testpass
 run dpd    dpd    test-001.example.com    10.99.0.1 testuser testpass
 run dnsfail dnsfail test-001.example.com  10.99.0.1 testuser testpass
+run sockets sockets test-001.example.com  10.99.0.1 testuser testpass
 run special ok    test-001.example.com    10.99.0.1 special 'p@$$ w0rd"'"'"';{}\'
 
 for f in ok auth cert idr crash dpd rekey; do

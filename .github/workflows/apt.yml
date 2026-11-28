@@ -1,0 +1,71 @@
+name: Publish the apt repository
+
+# Adds signed apt repository files (Packages, Release, InRelease, ...) to a release, next to its
+# .deb, so that the apt source `.../releases/latest/download ./` serves the newest build.
+# Runs after every published build, and by hand for an existing release. See docs/APT.md.
+
+on:
+  workflow_call:
+    inputs:
+      release:
+        description: "Release tag (empty = latest release)"
+        type: string
+        default: ""
+    secrets:
+      APT_SIGNING_KEY:
+        required: false
+  workflow_dispatch:
+    inputs:
+      release:
+        description: "Release tag (empty = latest release)"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+concurrency:
+  group: apt-repo
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    name: Sign and upload the apt repository files
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Check for the signing key
+        id: key
+        env:
+          APT_SIGNING_KEY: ${{ secrets.APT_SIGNING_KEY }}
+        run: |
+          if [ -z "$APT_SIGNING_KEY" ]; then
+            echo "::warning::The APT_SIGNING_KEY secret is not set, so no apt repository files were published (see docs/APT.md)."
+            echo "present=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build and upload
+        if: steps.key.outputs.present == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          APT_SIGNING_KEY: ${{ secrets.APT_SIGNING_KEY }}
+          RELEASE: ${{ inputs.release }}
+        run: |
+          set -euo pipefail
+          sudo apt-get install -y -qq apt-utils > /dev/null
+          if [ -z "$RELEASE" ]; then
+            RELEASE=$(gh release view --json tagName --jq .tagName)
+          fi
+          echo "release: $RELEASE"
+          mkdir repo
+          gh release download "$RELEASE" --pattern '*.deb' --dir repo
+          ./scripts/apt-repo.sh repo
+          # The key the repository is signed with must be the one published in apt/.
+          gpg --dearmor < apt/windscribe-extra.asc > "$RUNNER_TEMP/published-key.gpg"
+          gpgv --keyring "$RUNNER_TEMP/published-key.gpg" repo/InRelease
+          gh release upload "$RELEASE" repo/Packages repo/Packages.gz repo/Release repo/Release.gpg \
+              repo/InRelease apt/windscribe-extra.asc --clobber

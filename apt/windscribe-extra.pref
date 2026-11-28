@@ -1,0 +1,8 @@
+# Keep Windscribe from the IKEv2 build: never replace it with the official package.
+Package: windscribe
+Pin: release o=windscribe_extra_linux
+Pin-Priority: 1001
+
+Package: windscribe
+Pin: release *
+Pin-Priority: -1

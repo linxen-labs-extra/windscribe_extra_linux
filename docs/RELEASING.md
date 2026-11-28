@@ -27,6 +27,8 @@ pull request can be checked safely.
 
 - `windscribe_<version>_amd64.deb`
 - `SHA256SUMS`
+- The signed apt repository files (`Packages`, `Release`, `InRelease`, `Release.gpg`) and the public key,
+  added by the [apt workflow](../.github/workflows/apt.yml) (see [APT.md](APT.md))
 - Release notes with install steps, test results and checksums, and a link to the [changelog](../CHANGELOG.md)
 
 ## Checklist when changing the patches

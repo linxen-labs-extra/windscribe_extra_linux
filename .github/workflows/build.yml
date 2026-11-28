@@ -207,6 +207,7 @@ jobs:
             echo '```'
             echo "sudo apt install ~/Downloads/$name"
             echo '```'
+            echo "Or let apt install it and keep it updated: [docs/APT.md](${{ github.server_url }}/${{ github.repository }}/blob/main/docs/APT.md)."
             echo "If the app offers to install an official update, decline it: it would remove IKEv2."
             echo
             echo "What changed: see the [changelog](${{ github.server_url }}/${{ github.repository }}/blob/${{ github.sha }}/CHANGELOG.md)."
@@ -252,3 +253,13 @@ jobs:
             gh issue create --title "Build failed: $RELEASE" --label build-failure \
               --body-file body.md
           fi
+
+  apt:
+    name: Publish the apt repository
+    needs: [check, build]
+    if: github.ref == 'refs/heads/main' && needs.build.result == 'success'
+    uses: ./.github/workflows/apt.yml
+    with:
+      release: ${{ needs.check.outputs.release }}
+    secrets:
+      APT_SIGNING_KEY: ${{ secrets.APT_SIGNING_KEY }}

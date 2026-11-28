@@ -6,6 +6,10 @@ All notable changes to this project are documented here. The format follows
 
 ## Unreleased
 
+### Added
+- **apt repository.** Each release is also a signed apt repository, so the build can be installed and
+  updated with `apt`. A pin keeps the official package from replacing it. See [docs/APT.md](docs/APT.md).
+
 ## 2.26.4-ikev2.6 - 2026-11-28
 
 ### Added

@@ -1,0 +1,3031 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "Windscribe Fork (local)" <fork@localhost>
+Date: Fri, 27 Nov 2026 16:26:21 -0500
+Subject: [PATCH 1/7] Add IKEv2 support on Linux via a private strongSwan
+ charon
+
+The Linux build listed IKEv2 as unsupported and its connector was a stub.
+This implements it end to end:
+
+- helper: new Ikev2Controller runs a private charon (charon-systemd or
+  charon) with a generated strongswan.conf (random IKE ports, own VICI
+  socket, no route installation, DNS written to a private file), binds the
+  tunnel to an XFRM interface (wsikev2), loads the system CA bundle, EAP
+  credentials and the connection over VICI, and reports status. Routes
+  (0/1 + 128/1 into the interface, server pinned to the pre-VPN gateway)
+  and DNS (through the existing DNS scripts) are applied once connected.
+- helper: minimal VICI codec/client (no libvici build dependency).
+- helper protocol: startIkev2 / stopIkev2 / getIkev2Status /
+  configureIkev2Network appended to HelperCommand.
+- engine: IKEv2Connection_linux drives the helper from a worker thread,
+  maps failures to ConnectError, reports traffic statistics.
+- Protocol::supportedProtocols(): IKEv2 enabled on Linux (same order as
+  Windows/macOS).
+- .deb: depends on the strongSwan packages that provide charon, VICI,
+  OpenSSL crypto and EAP-MSCHAPv2.
+- tests: offline unit tests for the codec, config and parsers; engine
+  tests for the protocol list and error mapping.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/client/client-common/types/protocol.cpp   |   7 +-
+ .../ikev2/ikev2connection_linux.cpp           | 176 +++++-
+ .../connectors/ikev2/ikev2connection_linux.h  |  21 +-
+ .../tests/ikev2connection.test.cpp            |  27 +
+ .../tests/ikev2connection.test.h              |   4 +
+ .../engine/engine/helper/helper_posix.cpp     |  68 +++
+ .../engine/engine/helper/helper_posix.h       |  11 +
+ src/helper/common/helper_commands.h           |  26 +-
+ src/helper/linux/CMakeLists.txt               |   4 +
+ src/helper/linux/ikev2/ikev2_config.cpp       | 433 +++++++++++++
+ src/helper/linux/ikev2/ikev2_config.h         |  82 +++
+ src/helper/linux/ikev2/ikev2_controller.cpp   | 572 ++++++++++++++++++
+ src/helper/linux/ikev2/ikev2_controller.h     |  77 +++
+ src/helper/linux/ikev2/vici_client.cpp        | 279 +++++++++
+ src/helper/linux/ikev2/vici_client.h          |  45 ++
+ src/helper/linux/ikev2/vici_message.cpp       | 336 ++++++++++
+ src/helper/linux/ikev2/vici_message.h         | 103 ++++
+ src/helper/linux/main.cpp                     |   5 +
+ src/helper/linux/process_command.cpp          |  45 ++
+ src/helper/linux/process_command.h            |  10 +-
+ src/helper/linux/tests/CMakeLists.txt         |   9 +
+ src/helper/linux/tests/ikev2config.test.cpp   | 357 +++++++++++
+ .../gui/linux/debian_package/DEBIAN/control   |   3 +-
+ 23 files changed, 2682 insertions(+), 18 deletions(-)
+ create mode 100644 src/helper/linux/ikev2/ikev2_config.cpp
+ create mode 100644 src/helper/linux/ikev2/ikev2_config.h
+ create mode 100644 src/helper/linux/ikev2/ikev2_controller.cpp
+ create mode 100644 src/helper/linux/ikev2/ikev2_controller.h
+ create mode 100644 src/helper/linux/ikev2/vici_client.cpp
+ create mode 100644 src/helper/linux/ikev2/vici_client.h
+ create mode 100644 src/helper/linux/ikev2/vici_message.cpp
+ create mode 100644 src/helper/linux/ikev2/vici_message.h
+ create mode 100644 src/helper/linux/tests/ikev2config.test.cpp
+
+diff --git a/src/client/client-common/types/protocol.cpp b/src/client/client-common/types/protocol.cpp
+index 0826623f..c7c7b5ce 100644
+--- a/src/client/client-common/types/protocol.cpp
++++ b/src/client/client-common/types/protocol.cpp
+@@ -108,11 +108,10 @@ Protocol Protocol::fromString(const QString &strProtocol)
+ // return supported protocols depending on the OS in the preferred order of use
+ QList<Protocol> types::Protocol::supportedProtocols()
+ {
+-#if defined(Q_OS_WIN) || defined(Q_OS_MACOS)
++#if defined(Q_OS_WIN) || defined(Q_OS_MACOS) || defined(Q_OS_LINUX)
++    // Linux: IKEv2 is provided by the helper's strongSwan backend (custom build), so all platforms
++    // share the same list and failover order.
+     return QList<Protocol>() << WIREGUARD << IKEV2 << OPENVPN_UDP << OPENVPN_TCP << STUNNEL << WSTUNNEL;
+-#elif defined(Q_OS_LINUX)
+-    // Currently Linux doesn't support IKEv2
+-    return QList<Protocol>() << WIREGUARD << OPENVPN_UDP << OPENVPN_TCP << STUNNEL << WSTUNNEL;
+ #endif
+ }
+ 
+diff --git a/src/client/engine/engine/connectionmanager/connectors/ikev2/ikev2connection_linux.cpp b/src/client/engine/engine/connectionmanager/connectors/ikev2/ikev2connection_linux.cpp
+index d012a092..90c7a4d6 100644
+--- a/src/client/engine/engine/connectionmanager/connectors/ikev2/ikev2connection_linux.cpp
++++ b/src/client/engine/engine/connectionmanager/connectors/ikev2/ikev2connection_linux.cpp
+@@ -1,33 +1,193 @@
+ #include "ikev2connection_linux.h"
+-#include <QCoreApplication>
++
++#include "utils/crashhandler.h"
++#include "utils/log/categories.h"
++
++namespace {
++
++// Name of the XFRM interface the helper creates (helper/linux/ikev2/ikev2_config.h).
++const char *kIkev2InterfaceName = "wsikev2";
++
++constexpr unsigned long kConnectingPollMs = 250;
++constexpr unsigned long kConnectedPollMs = 1000;
++
++} // namespace
+ 
+ IKEv2Connection_linux::IKEv2Connection_linux(QObject *parent, Helper *helper, types::Protocol protocol, const Ikev2SessionParams &sessionParams) :
+-    Ikev2ConnectionBase(parent, protocol, sessionParams)
++    Ikev2ConnectionBase(parent, protocol, sessionParams), helper_(helper), state_(State::Disconnected), doStop_(false)
+ {
+-    Q_UNUSED(helper);
+ }
+ 
+ IKEv2Connection_linux::~IKEv2Connection_linux()
+ {
++    doStop_ = true;
++    wait();
+ }
+ 
+ void IKEv2Connection_linux::startConnect()
+ {
+-    QMetaObject::invokeMethod(this, "fakeImpl");
++    // Make sure a previous run has fully finished (it stops the helper side on its way out).
++    doStop_ = true;
++    wait();
++    doStop_ = false;
++
++    qCInfo(LOG_IKEV2) << "Connecting to" << descr_.hostname << "(" << descr_.ip << ") with IKEv2";
++    state_ = State::Connecting;
++    start(LowPriority);
+ }
+ 
+ void IKEv2Connection_linux::startDisconnect()
+ {
+-    emit disconnected();
++    if (!isRunning()) {
++        state_ = State::Disconnected;
++        emit disconnected();
++        return;
++    }
++    doStop_ = true;
+ }
+ 
+ bool IKEv2Connection_linux::isDisconnected() const
+ {
+-    return  true;
++    return state_ == State::Disconnected;
+ }
+ 
+-void IKEv2Connection_linux::fakeImpl()
++ConnectError IKEv2Connection_linux::mapError(Ikev2ErrorCode error, bool wasConnected)
+ {
+-    emit error(ConnectError::kVpnServiceSetupFailure);
++    if (wasConnected) {
++        // An established tunnel dropped: let the engine reconnect.
++        return ConnectError::kTransientTunnelFailure;
++    }
++    switch (error) {
++    case kIkev2ErrorAuth:
++        return ConnectError::kAuthFailure;
++    case kIkev2ErrorCharonMissing:
++    case kIkev2ErrorSetup:
++        return ConnectError::kVpnServiceSetupFailure;
++    case kIkev2ErrorUnreachable:
++    case kIkev2ErrorServerCert:
++    case kIkev2ErrorTunnelLost:
++    case kIkev2ErrorUnknown:
++    case kIkev2ErrorNone:
++    default:
++        return ConnectError::kTunnelEstablishmentFailure;
++    }
+ }
+ 
++void IKEv2Connection_linux::finishWithError(ConnectError err)
++{
++    helper_->stopIkev2();
++    state_ = State::Disconnected;
++    emit error(err);
++}
++
++void IKEv2Connection_linux::run()
++{
++    BIND_CRASH_HANDLER_FOR_THREAD();
++
++    Ikev2ErrorCode startError = kIkev2ErrorNone;
++    if (!helper_->startIkev2(descr_.hostname, descr_.ip, username(), password(), startError)) {
++        if (startError == kIkev2ErrorCharonMissing) {
++            qCCritical(LOG_IKEV2) << "strongSwan is not installed (need strongswan-charon or charon-systemd, and libcharon-extra-plugins)";
++        } else {
++            qCCritical(LOG_IKEV2) << "Helper could not start the IKEv2 connection, error" << (int)startError;
++        }
++        finishWithError(mapError(startError, false));
++        return;
++    }
++
++    bool isConnected = false;
++    quint64 lastBytesIn = 0, lastBytesOut = 0;
++
++    for (;;) {
++        if (doStop_) {
++            helper_->stopIkev2();
++            state_ = State::Disconnected;
++            qCInfo(LOG_IKEV2) << "IKEv2 disconnected";
++            emit disconnected();
++            return;
++        }
++
++        Ikev2ServiceState status = kIkev2StateNone;
++        Ikev2ErrorCode err = kIkev2ErrorNone;
++        QString virtualIp;
++        QStringList pushedDns;
++        quint64 bytesIn = 0, bytesOut = 0;
++        if (!helper_->getIkev2Status(status, err, virtualIp, pushedDns, bytesIn, bytesOut)) {
++            qCCritical(LOG_IKEV2) << "Failed to query IKEv2 status from the helper";
++            finishWithError(mapError(kIkev2ErrorSetup, isConnected));
++            return;
++        }
++
++        unsigned long sleepMs = kConnectingPollMs;
++        switch (status) {
++        case kIkev2StateConnecting:
++            break;
++
++        case kIkev2StateConnected: {
++            if (!isConnected) {
++                // A custom DNS from the app settings replaces the server-pushed resolvers, as for the
++                // other protocols.
++                QStringList dns = pushedDns;
++                if (!env_.primaryDnsServer.isEmpty()) {
++                    dns = QStringList() << env_.primaryDnsServer;
++                }
++                if (dns.isEmpty()) {
++                    qCWarning(LOG_IKEV2) << "Server pushed no DNS servers; keeping the system resolvers";
++                }
++                if (!helper_->configureIkev2Network(dns)) {
++                    qCCritical(LOG_IKEV2) << "Failed to configure routes/DNS for the IKEv2 tunnel";
++                    finishWithError(ConnectError::kAdapterSetupFailure);
++                    return;
++                }
++
++                // Point-to-point XFRM interface: like WireGuard, the client address doubles as the
++                // gateway so routing consumers emit "dev <iface>". IKEv2 is IPv4-only here.
++                AdapterGatewayInfo info;
++                info.setAdapterName(kIkev2InterfaceName);
++                const types::IpAddress vip(virtualIp.toStdString());
++                info.addAdapterIp(vip);
++                info.addGatewayIp(vip);
++                for (const QString &d : dns) {
++                    const types::IpAddress ip(d.toStdString());
++                    if (ip.isValid()) {
++                        info.addDnsServer(ip);
++                    }
++                }
++                info.setRemoteIp(types::IpAddress(descr_.ip.toStdString()));
++
++                isConnected = true;
++                state_ = State::Connected;
++                qCInfo(LOG_IKEV2) << "IKEv2 connected, virtual IP" << virtualIp << "DNS" << dns;
++                emit connected(info);
++            }
++
++            // Counters restart when a CHILD_SA is rekeyed; never report a negative delta.
++            if (bytesIn < lastBytesIn || bytesOut < lastBytesOut) {
++                lastBytesIn = 0;
++                lastBytesOut = 0;
++            }
++            const quint64 deltaIn = bytesIn - lastBytesIn;
++            const quint64 deltaOut = bytesOut - lastBytesOut;
++            if (deltaIn || deltaOut) {
++                lastBytesIn = bytesIn;
++                lastBytesOut = bytesOut;
++                emit statisticsUpdated(deltaIn, deltaOut, false);
++            }
++            sleepMs = kConnectedPollMs;
++            break;
++        }
++
++        case kIkev2StateError:
++        case kIkev2StateNone:
++        default:
++            qCWarning(LOG_IKEV2) << "IKEv2" << (isConnected ? "tunnel lost" : "connection failed") << ", helper error" << (int)err;
++            finishWithError(mapError(status == kIkev2StateNone ? kIkev2ErrorTunnelLost : err, isConnected));
++            return;
++        }
++
++        // Sleep in small steps so a disconnect request is honoured quickly.
++        for (unsigned long slept = 0; slept < sleepMs && !doStop_; slept += 50) {
++            QThread::msleep(50);
++        }
++    }
++}
+diff --git a/src/client/engine/engine/connectionmanager/connectors/ikev2/ikev2connection_linux.h b/src/client/engine/engine/connectionmanager/connectors/ikev2/ikev2connection_linux.h
+index 010d65ad..a12185ab 100644
+--- a/src/client/engine/engine/connectionmanager/connectors/ikev2/ikev2connection_linux.h
++++ b/src/client/engine/engine/connectionmanager/connectors/ikev2/ikev2connection_linux.h
+@@ -1,10 +1,15 @@
+ #pragma once
+ 
++#include <atomic>
+ #include <QObject>
+ 
+ #include "engine/connectionmanager/connectors/ikev2/ikev2connectionbase.h"
+ #include "engine/helper/helper.h"
+ 
++// Linux IKEv2 connector (custom build). The privileged helper runs a private strongSwan charon and
++// binds the tunnel to an XFRM interface; this class drives it from a worker thread (start, poll the
++// status, configure routes/DNS once established, stop), the same way the WireGuard connector drives
++// the helper's WireGuard backend.
+ class IKEv2Connection_linux : public Ikev2ConnectionBase
+ {
+     Q_OBJECT
+@@ -16,9 +21,19 @@ public:
+     void startDisconnect() override;
+     bool isDisconnected() const override;
+ 
+-    //QString getConnectedTapTunAdapterName() override;
++    // Maps a helper-side failure to the engine's ConnectError, depending on whether the tunnel had
++    // already been established (a drop) or not (a failed attempt). Public for the unit tests.
++    static ConnectError mapError(Ikev2ErrorCode error, bool wasConnected);
+ 
+-private slots:
+-    void fakeImpl();
++protected:
++    void run() override;
+ 
++private:
++    enum class State { Disconnected, Connecting, Connected };
++
++    void finishWithError(ConnectError err);
++
++    Helper *helper_;
++    std::atomic<State> state_;
++    std::atomic<bool> doStop_;
+ };
+diff --git a/src/client/engine/engine/connectionmanager/tests/ikev2connection.test.cpp b/src/client/engine/engine/connectionmanager/tests/ikev2connection.test.cpp
+index 200d7264..8e9fb413 100644
+--- a/src/client/engine/engine/connectionmanager/tests/ikev2connection.test.cpp
++++ b/src/client/engine/engine/connectionmanager/tests/ikev2connection.test.cpp
+@@ -6,6 +6,9 @@
+ #include "engine/connectionmanager/connectors/ikev2/ikev2connectionbase.h"
+ #include "extraconfig_mock.h"
+ #include "utils/extraconfig.h"
++#ifdef Q_OS_LINUX
++#include "engine/connectionmanager/connectors/ikev2/ikev2connection_linux.h"
++#endif
+ 
+ namespace {
+ 
+@@ -124,4 +127,28 @@ void TestIkev2Connection::testCredentialPickDescrForStaticIpNode()
+     QCOMPARE(conn.password(), QString("static-pass"));
+ }
+ 
++void TestIkev2Connection::testIkev2IsSupportedProtocol()
++{
++    // IKEv2 is offered on every desktop platform, Linux included (custom build), right after WireGuard.
++    const QList<types::Protocol> protocols = types::Protocol::supportedProtocols();
++    QVERIFY(protocols.contains(types::Protocol(types::Protocol::IKEV2)));
++    QCOMPARE(protocols.indexOf(types::Protocol(types::Protocol::IKEV2)), 1);
++}
++
++#ifdef Q_OS_LINUX
++void TestIkev2Connection::testLinuxErrorMapping()
++{
++    // Failed attempts.
++    QCOMPARE(IKEv2Connection_linux::mapError(kIkev2ErrorAuth, false), ConnectError::kAuthFailure);
++    QCOMPARE(IKEv2Connection_linux::mapError(kIkev2ErrorCharonMissing, false), ConnectError::kVpnServiceSetupFailure);
++    QCOMPARE(IKEv2Connection_linux::mapError(kIkev2ErrorSetup, false), ConnectError::kVpnServiceSetupFailure);
++    QCOMPARE(IKEv2Connection_linux::mapError(kIkev2ErrorUnreachable, false), ConnectError::kTunnelEstablishmentFailure);
++    QCOMPARE(IKEv2Connection_linux::mapError(kIkev2ErrorServerCert, false), ConnectError::kTunnelEstablishmentFailure);
++    QCOMPARE(IKEv2Connection_linux::mapError(kIkev2ErrorUnknown, false), ConnectError::kTunnelEstablishmentFailure);
++    // Any failure after the tunnel was up is a drop the engine should reconnect from.
++    QCOMPARE(IKEv2Connection_linux::mapError(kIkev2ErrorAuth, true), ConnectError::kTransientTunnelFailure);
++    QCOMPARE(IKEv2Connection_linux::mapError(kIkev2ErrorTunnelLost, true), ConnectError::kTransientTunnelFailure);
++}
++#endif
++
+ QTEST_MAIN(TestIkev2Connection)
+diff --git a/src/client/engine/engine/connectionmanager/tests/ikev2connection.test.h b/src/client/engine/engine/connectionmanager/tests/ikev2connection.test.h
+index 3e2fe215..4ce665a5 100644
+--- a/src/client/engine/engine/connectionmanager/tests/ikev2connection.test.h
++++ b/src/client/engine/engine/connectionmanager/tests/ikev2connection.test.h
+@@ -18,4 +18,8 @@ private slots:
+     void testPrepareExtraConfigNonDomainIgnored();
+     void testCredentialPickSessionForDefaultNode();
+     void testCredentialPickDescrForStaticIpNode();
++    void testIkev2IsSupportedProtocol();
++#ifdef Q_OS_LINUX
++    void testLinuxErrorMapping();
++#endif
+ };
+diff --git a/src/client/engine/engine/helper/helper_posix.cpp b/src/client/engine/engine/helper/helper_posix.cpp
+index b6f694fb..f7a2db2c 100644
+--- a/src/client/engine/engine/helper/helper_posix.cpp
++++ b/src/client/engine/engine/helper/helper_posix.cpp
+@@ -301,3 +301,71 @@ void Helper_posix::installerCleanupStaged()
+     sendCommand(HelperCommand::installerCleanupStaged);
+ }
+ 
++
++#if defined(Q_OS_LINUX)
++static CmdDnsManager currentDnsManager()
++{
++    switch (DnsScripts_linux::instance().dnsManager()) {
++    case DnsScripts_linux::SCRIPT_TYPE::SYSTEMD_RESOLVED:
++        return kSystemdResolved;
++    case DnsScripts_linux::SCRIPT_TYPE::RESOLV_CONF:
++        return kResolvConf;
++    case DnsScripts_linux::SCRIPT_TYPE::NETWORK_MANAGER:
++    default:
++        return kNetworkManager;
++    }
++}
++
++bool Helper_posix::startIkev2(const QString &remoteId, const QString &serverIp, const QString &username,
++                              const QString &password, Ikev2ErrorCode &error)
++{
++    auto result = sendCommand(HelperCommand::startIkev2, remoteId.toStdString(), serverIp.toStdString(),
++                              username.toStdString(), password.toStdString());
++    bool success = false;
++    error = kIkev2ErrorSetup;
++    deserializeAnswer(result, success, error);
++    return success;
++}
++
++bool Helper_posix::stopIkev2()
++{
++    auto result = sendCommand(HelperCommand::stopIkev2);
++    bool success = false;
++    deserializeAnswer(result, success);
++    return success;
++}
++
++bool Helper_posix::getIkev2Status(Ikev2ServiceState &state, Ikev2ErrorCode &error, QString &virtualIp,
++                                  QStringList &dnsServers, quint64 &bytesIn, quint64 &bytesOut)
++{
++    state = kIkev2StateError;
++    error = kIkev2ErrorSetup;
++    virtualIp.clear();
++    dnsServers.clear();
++    bytesIn = bytesOut = 0;
++
++    auto result = sendCommand(HelperCommand::getIkev2Status);
++    if (result.empty()) {
++        return false;
++    }
++    std::string vip;
++    std::vector<std::string> dns;
++    unsigned long long in = 0, out = 0;
++    deserializeAnswer(result, state, error, vip, dns, in, out);
++    virtualIp = QString::fromStdString(vip);
++    for (const auto &d : dns) {
++        dnsServers << QString::fromStdString(d);
++    }
++    bytesIn = in;
++    bytesOut = out;
++    return true;
++}
++
++bool Helper_posix::configureIkev2Network(const QStringList &dnsServers)
++{
++    auto result = sendCommand(HelperCommand::configureIkev2Network, toStdVector(dnsServers), currentDnsManager());
++    bool success = false;
++    deserializeAnswer(result, success);
++    return success;
++}
++#endif
+diff --git a/src/client/engine/engine/helper/helper_posix.h b/src/client/engine/engine/helper/helper_posix.h
+index 3bdfaa58..542c382d 100644
+--- a/src/client/engine/engine/helper/helper_posix.h
++++ b/src/client/engine/engine/helper/helper_posix.h
+@@ -54,5 +54,16 @@ public:
+ 
+     bool clearWifiHistoryData();
+ 
++#if defined(Q_OS_LINUX)
++    // IKEv2 via the helper's private strongSwan charon (Linux custom build).
++    bool startIkev2(const QString &remoteId, const QString &serverIp, const QString &username,
++                    const QString &password, Ikev2ErrorCode &error);
++    bool stopIkev2();
++    // Returns false when the helper could not be queried (state is then kIkev2StateError).
++    bool getIkev2Status(Ikev2ServiceState &state, Ikev2ErrorCode &error, QString &virtualIp,
++                        QStringList &dnsServers, quint64 &bytesIn, quint64 &bytesOut);
++    bool configureIkev2Network(const QStringList &dnsServers);
++#endif
++
+     void installerCleanupStaged();
+ };
+diff --git a/src/helper/common/helper_commands.h b/src/helper/common/helper_commands.h
+index 7ef03338..4d4a4c6c 100644
+--- a/src/helper/common/helper_commands.h
++++ b/src/helper/common/helper_commands.h
+@@ -105,7 +105,13 @@ enum class HelperCommand {
+     resetMacAddresses,
+     setOpenVpnDcoMode,
+     installerStageAndVerify,
+-    installerCleanupStaged
++    installerCleanupStaged,
++
++    // Linux IKEv2 (custom build). Appended last so every earlier command keeps its numeric id.
++    startIkev2,
++    stopIkev2,
++    getIkev2Status,
++    configureIkev2Network
+ };
+ 
+ 
+@@ -163,6 +169,24 @@ enum WireGuardServiceState {
+     kWgStateActive,     // WireGuard is connected.
+ };
+ 
++enum Ikev2ServiceState {
++    kIkev2StateNone,        // no IKEv2 connection
++    kIkev2StateConnecting,  // charon is negotiating
++    kIkev2StateConnected,   // IKE + CHILD SA installed, virtual IP assigned
++    kIkev2StateError,       // the attempt failed or the tunnel dropped; see Ikev2ErrorCode
++};
++
++enum Ikev2ErrorCode {
++    kIkev2ErrorNone,
++    kIkev2ErrorCharonMissing,  // strongSwan is not installed
++    kIkev2ErrorSetup,          // local setup failed (interface, charon start, VICI)
++    kIkev2ErrorAuth,           // server rejected the EAP credentials
++    kIkev2ErrorServerCert,     // server certificate could not be verified
++    kIkev2ErrorUnreachable,    // server did not answer
++    kIkev2ErrorTunnelLost,     // an established tunnel went away
++    kIkev2ErrorUnknown,
++};
++
+ struct ConnectStatus {
+     bool isConnected;
+     CmdProtocolType protocol;
+diff --git a/src/helper/linux/CMakeLists.txt b/src/helper/linux/CMakeLists.txt
+index 27e5ff60..388687e6 100644
+--- a/src/helper/linux/CMakeLists.txt
++++ b/src/helper/linux/CMakeLists.txt
+@@ -27,6 +27,10 @@ set(SOURCES
+     dnsleakprotect.cpp
+     firewallcontroller.cpp
+     firewallonboot.cpp
++    ikev2/ikev2_config.cpp
++    ikev2/ikev2_controller.cpp
++    ikev2/vici_client.cpp
++    ikev2/vici_message.cpp
+     installer_verifier.cpp
+     main.cpp
+     nftables/nftablescontroller.cpp
+diff --git a/src/helper/linux/ikev2/ikev2_config.cpp b/src/helper/linux/ikev2/ikev2_config.cpp
+new file mode 100644
+index 00000000..328eab0c
+--- /dev/null
++++ b/src/helper/linux/ikev2/ikev2_config.cpp
+@@ -0,0 +1,433 @@
++#include "ikev2_config.h"
++
++#include <arpa/inet.h>
++#include <cctype>
++#include <sstream>
++
++namespace ikev2 {
++
++namespace {
++
++bool isIpv4(const std::string &s)
++{
++    struct in_addr addr;
++    return inet_pton(AF_INET, s.c_str(), &addr) == 1;
++}
++
++std::vector<std::string> tokens(const std::string &line)
++{
++    std::istringstream iss(line);
++    std::vector<std::string> out;
++    std::string t;
++    while (iss >> t) {
++        out.push_back(t);
++    }
++    return out;
++}
++
++uint64_t toUint64(const std::string *s)
++{
++    if (s == nullptr || s->empty() || s->size() > 20) {
++        return 0;
++    }
++    uint64_t v = 0;
++    for (char c : *s) {
++        if (c < '0' || c > '9') {
++            return 0;
++        }
++        v = v * 10 + static_cast<uint64_t>(c - '0');
++    }
++    return v;
++}
++
++} // namespace
++
++DaemonPaths makeDaemonPaths(const std::string &prefix)
++{
++    DaemonPaths p;
++    p.confFile = prefix + ".conf";
++    p.viciSocket = prefix + ".vici";
++    p.resolvFile = prefix + ".dns";
++    p.logFile = prefix + ".log";
++    p.pidFile = prefix + ".pid";
++    return p;
++}
++
++std::string buildStrongswanConf(const DaemonPaths &paths)
++{
++    // A private charon instance. It shares nothing with a system-wide strongSwan the user may run:
++    //  - random local IKE ports (port = 0), so it can coexist with a charon bound to 500/4500;
++    //  - its own VICI socket, so swanctl/system configs never see or touch our connection;
++    //  - no route installation (the helper routes into the XFRM interface itself);
++    //  - the resolve plugin writes into a private file instead of /etc/resolv.conf: the helper hands the
++    //    servers to the app's normal DNS scripts, exactly as for WireGuard;
++    //  - no revocation fetching (no network access outside the tunnel setup itself).
++    // charon-systemd reads the "charon-systemd" section and falls back to "charon"; both are set.
++    std::ostringstream c;
++    c << "# Generated by the Windscribe helper. Do not edit; rewritten on every IKEv2 connection.\n"
++         "charon {\n"
++         "    port = 0\n"
++         "    port_nat_t = 0\n"
++         "    install_routes = no\n"
++         "    install_virtual_ip = yes\n"
++         "    install_virtual_ip_on = " << kInterfaceName << "\n"
++         "    retransmit_tries = 3\n"
++         "    retransmit_timeout = 2.0\n"
++         "    retransmit_base = 1.4\n"
++         "    make_before_break = yes\n"
++         "    close_ike_on_child_failure = yes\n"
++         "    load_modular = no\n"
++         "    load = random nonce openssl aes sha1 sha2 hmac gcm md4 pem pkcs1 pkcs8 x509 revocation constraints "
++         "pubkey kernel-netlink socket-default vici eap-identity eap-mschapv2 resolve\n"
++         "    plugins {\n"
++         "        vici {\n"
++         "            socket = unix://" << paths.viciSocket << "\n"
++         "        }\n"
++         "        resolve {\n"
++         "            file = " << paths.resolvFile << "\n"
++         "            resolvconf {\n"
++         "                path = /nonexistent/resolvconf\n"
++         "            }\n"
++         "        }\n"
++         "        revocation {\n"
++         "            enable_ocsp = no\n"
++         "            enable_crl = no\n"
++         "        }\n"
++         "        socket-default {\n"
++         "            use_ipv6 = no\n"
++         "        }\n"
++         "    }\n"
++         "    syslog {\n"
++         "        daemon {\n"
++         "            default = -1\n"
++         "        }\n"
++         "        auth {\n"
++         "            default = -1\n"
++         "        }\n"
++         "    }\n"
++         "    filelog {\n"
++         "        windscribe {\n"
++         "            path = " << paths.logFile << "\n"
++         "            time_format = %b %e %T\n"
++         "            append = no\n"
++         "            flush_line = yes\n"
++         "            default = 1\n"
++         "            ike = 1\n"
++         "            cfg = 1\n"
++         "            enc = 0\n"
++         "            net = 0\n"
++         "        }\n"
++         "    }\n"
++         "}\n"
++         "charon-systemd {\n"
++         "    journal {\n"
++         "        default = -1\n"
++         "    }\n"
++         "}\n";
++    return c.str();
++}
++
++vici::Section buildLoadConnMessage(const ConnParams &params)
++{
++    // Algorithms mirror the official clients: Windows sets GCMAES256 / SHA384 / ECP384 (+PFS ECP384),
++    // macOS sets AES-256-GCM / SHA-256 / DH group 20 (ECP384). Offering both PRFs covers either server
++    // preference; ESP is offered with and without PFS.
++    vici::Section local;
++    local.add("auth", "eap-mschapv2");
++    local.add("eap_id", params.username);
++
++    vici::Section remote;
++    remote.add("auth", "pubkey");
++    remote.add("id", params.remoteId);
++
++    std::ostringstream ifId;
++    ifId << kIfId;
++
++    vici::Section child;
++    child.addList("remote_ts", {"0.0.0.0/0"});
++    child.addList("esp_proposals", {"aes256gcm16-ecp384", "aes256gcm16"});
++    child.add("mode", "tunnel");
++    child.add("if_id_in", ifId.str());
++    child.add("if_id_out", ifId.str());
++    child.add("dpd_action", "clear");
++    child.add("start_action", "none");
++    child.add("close_action", "none");
++
++    vici::Section children;
++    children.addSection(kConnName, child);
++
++    vici::Section conn;
++    conn.add("version", "2");
++    conn.addList("remote_addrs", {params.serverIp});
++    conn.addList("vips", {"0.0.0.0"});
++    conn.addList("proposals", {"aes256gcm16-prfsha384-ecp384", "aes256gcm16-prfsha256-ecp384"});
++    conn.add("encap", "no");
++    conn.add("mobike", "no");
++    conn.add("fragmentation", "yes");
++    conn.add("dpd_delay", "20s");
++    conn.add("keyingtries", "1");
++    conn.add("unique", "replace");
++    conn.add("send_certreq", "yes");
++    conn.addSection("local", local);
++    conn.addSection("remote", remote);
++    conn.addSection("children", children);
++
++    vici::Section msg;
++    msg.addSection(kConnName, conn);
++    return msg;
++}
++
++vici::Section buildLoadSharedMessage(const std::string &username, const std::string &password)
++{
++    vici::Section msg;
++    msg.add("id", std::string(kConnName) + "-eap");
++    msg.add("type", "EAP");
++    msg.add("data", password);
++    msg.addList("owners", {username});
++    return msg;
++}
++
++vici::Section buildLoadCaCertMessage(const std::string &pemCert)
++{
++    vici::Section msg;
++    msg.add("type", "X509");
++    msg.add("flag", "CA");
++    msg.add("data", pemCert);
++    return msg;
++}
++
++vici::Section buildInitiateMessage()
++{
++    // timeout -1: return immediately; progress is polled with list-sas.
++    vici::Section msg;
++    msg.add("child", kConnName);
++    msg.add("ike", kConnName);
++    msg.add("timeout", "-1");
++    msg.add("init-limits", "no");
++    return msg;
++}
++
++vici::Section buildTerminateMessage()
++{
++    vici::Section msg;
++    msg.add("ike", kConnName);
++    msg.add("force", "yes");
++    msg.add("timeout", "2000");
++    return msg;
++}
++
++vici::Section buildListSasMessage()
++{
++    vici::Section msg;
++    msg.add("ike", kConnName);
++    msg.add("noblock", "yes");
++    return msg;
++}
++
++bool isValidRemoteId(const std::string &hostname)
++{
++    if (hostname.empty() || hostname.size() > 253) {
++        return false;
++    }
++    std::size_t labelLen = 0;
++    char prev = '.';
++    for (char c : hostname) {
++        if (c == '.') {
++            if (labelLen == 0 || prev == '-') {
++                return false;
++            }
++            labelLen = 0;
++        } else if (std::isalnum(static_cast<unsigned char>(c)) || c == '-') {
++            if (c == '-' && labelLen == 0) {
++                return false;
++            }
++            if (++labelLen > 63) {
++                return false;
++            }
++        } else {
++            return false;
++        }
++        prev = c;
++    }
++    return labelLen > 0 && prev != '-' && hostname.find('.') != std::string::npos;
++}
++
++bool isValidCredential(const std::string &value)
++{
++    if (value.empty() || value.size() > 255) {
++        return false;
++    }
++    for (char c : value) {
++        const unsigned char u = static_cast<unsigned char>(c);
++        if (u < 0x20 || u > 0x7e) {
++            return false;
++        }
++    }
++    return true;
++}
++
++std::vector<std::string> splitPemCertificates(const std::string &bundle)
++{
++    static const std::string kBegin = "-----BEGIN CERTIFICATE-----";
++    static const std::string kEnd = "-----END CERTIFICATE-----";
++    std::vector<std::string> certs;
++    std::size_t pos = 0;
++    for (;;) {
++        const std::size_t b = bundle.find(kBegin, pos);
++        if (b == std::string::npos) {
++            break;
++        }
++        const std::size_t e = bundle.find(kEnd, b + kBegin.size());
++        if (e == std::string::npos) {
++            break;
++        }
++        certs.push_back(bundle.substr(b, e + kEnd.size() - b) + "\n");
++        pos = e + kEnd.size();
++    }
++    return certs;
++}
++
++const std::vector<std::string> &caBundleCandidates()
++{
++    static const std::vector<std::string> kPaths = {
++        "/etc/ssl/certs/ca-certificates.crt",                 // Debian, Ubuntu, Arch, Gentoo
++        "/etc/pki/tls/certs/ca-bundle.crt",                   // Fedora, RHEL
++        "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",  // Fedora, RHEL (extracted)
++        "/etc/ssl/ca-bundle.pem",                             // openSUSE
++        "/var/lib/ca-certificates/ca-bundle.pem",             // openSUSE
++        "/etc/ssl/cert.pem",                                  // Arch, Alpine
++    };
++    return kPaths;
++}
++
++const std::vector<std::string> &charonCandidates()
++{
++    // charon-systemd first: it never writes /run/charon.pid, so it cannot collide with a system charon
++    // started by the legacy "ipsec" starter. Plain charon is the fallback for distros that only ship it.
++    static const std::vector<std::string> kPaths = {
++        "/usr/sbin/charon-systemd",
++        "/usr/lib/ipsec/charon",                 // Debian, Ubuntu (strongswan-charon)
++        "/usr/libexec/ipsec/charon",             // Arch, older Fedora
++        "/usr/libexec/strongswan/charon",        // Fedora, RHEL
++        "/usr/lib/strongswan/charon",            // openSUSE
++    };
++    return kPaths;
++}
++
++std::vector<std::string> parseNameservers(const std::string &resolvConf)
++{
++    std::vector<std::string> servers;
++    std::istringstream iss(resolvConf);
++    std::string line;
++    while (std::getline(iss, line)) {
++        const auto t = tokens(line);
++        if (t.size() >= 2 && t[0] == "nameserver" && isIpv4(t[1])) {
++            bool dup = false;
++            for (const auto &s : servers) {
++                dup = dup || s == t[1];
++            }
++            if (!dup) {
++                servers.push_back(t[1]);
++            }
++        }
++    }
++    return servers;
++}
++
++bool parseRouteGet(const std::string &output, std::string &gateway, std::string &device)
++{
++    gateway.clear();
++    device.clear();
++    std::istringstream iss(output);
++    std::string line;
++    while (std::getline(iss, line)) {
++        const auto t = tokens(line);
++        for (std::size_t i = 0; i + 1 < t.size(); ++i) {
++            if (t[i] == "via" && gateway.empty() && isIpv4(t[i + 1])) {
++                gateway = t[i + 1];
++            } else if (t[i] == "dev" && device.empty()) {
++                device = t[i + 1];
++            }
++        }
++        if (!device.empty()) {
++            break;
++        }
++    }
++    return !device.empty();
++}
++
++SaInfo parseListSaEvents(const std::vector<vici::Section> &events)
++{
++    SaInfo info;
++    for (const auto &event : events) {
++        const vici::Section *ike = event.section(kConnName);
++        if (ike == nullptr) {
++            continue;
++        }
++        const std::string *state = ike->get("state");
++        SaState s = SaState::None;
++        if (state != nullptr) {
++            if (*state == "ESTABLISHED" || *state == "REKEYING" || *state == "REKEYED") {
++                s = SaState::Established;
++            } else if (*state == "CREATED" || *state == "CONNECTING") {
++                s = SaState::Connecting;
++            }
++            // PASSIVE / DELETING / DESTROYING count as gone.
++        }
++        if (s == SaState::None) {
++            continue;
++        }
++        // Prefer an established SA if several are listed (e.g. during a replace).
++        if (info.state == SaState::Established && s != SaState::Established) {
++            continue;
++        }
++        SaInfo candidate;
++        candidate.state = s;
++        if (const auto *vips = ike->list("local-vips")) {
++            for (const auto &vip : *vips) {
++                if (isIpv4(vip)) {
++                    candidate.virtualIp = vip;
++                    break;
++                }
++            }
++        }
++        if (const vici::Section *children = ike->section("child-sas")) {
++            for (const auto &child : children->sections()) {
++                const std::string *cstate = child.second->get("state");
++                if (cstate != nullptr && (*cstate == "INSTALLED" || *cstate == "REKEYING" || *cstate == "REKEYED")) {
++                    if (*cstate == "INSTALLED") {
++                        candidate.childInstalled = true;
++                    }
++                    candidate.bytesIn += toUint64(child.second->get("bytes-in"));
++                    candidate.bytesOut += toUint64(child.second->get("bytes-out"));
++                }
++            }
++        }
++        info = candidate;
++    }
++    return info;
++}
++
++FailureKind classifyFailure(const std::string &charonLog)
++{
++    auto has = [&charonLog](const char *s) { return charonLog.find(s) != std::string::npos; };
++    // Server certificate problems are checked first: the client aborts with AUTHENTICATION_FAILED too,
++    // which must not be reported to the user as "wrong credentials".
++    if (has("no trusted RSA public key found") || has("no trusted ECDSA public key found") ||
++        has("no trusted public key found") || has("constraint check failed") ||
++        has("no issuer certificate found") || has("certificate was revoked") ||
++        has("does not match to")) {
++        return FailureKind::ServerCertificate;
++    }
++    if (has("received AUTHENTICATION_FAILED notify") || has("EAP method EAP_MSCHAPV2 failed") ||
++        has("received EAP_FAILURE") || has("EAP-MS-CHAPv2 failed")) {
++        return FailureKind::Authentication;
++    }
++    if (has("giving up after") || has("peer not responding") || has("unable to resolve") ||
++        has("error writing to socket")) {
++        return FailureKind::Unreachable;
++    }
++    return FailureKind::Unknown;
++}
++
++} // namespace ikev2
+diff --git a/src/helper/linux/ikev2/ikev2_config.h b/src/helper/linux/ikev2/ikev2_config.h
+new file mode 100644
+index 00000000..359c2b39
+--- /dev/null
++++ b/src/helper/linux/ikev2/ikev2_config.h
+@@ -0,0 +1,82 @@
++#pragma once
++
++// Pure functions behind the Linux IKEv2 implementation: strongswan.conf generation, the VICI messages
++// we send to charon, and parsers for what we read back. Nothing here touches the system, so all of
++// it is covered by offline unit tests (tests/ikev2config.test.cpp).
++
++#include <cstdint>
++#include <string>
++#include <vector>
++
++#include "vici_message.h"
++
++namespace ikev2 {
++
++// Name of the connection and its child SA inside our private charon.
++inline constexpr const char *kConnName = "windscribe";
++// XFRM interface the tunnel is bound to (policies/SAs carry kIfId, so only traffic routed into this
++// interface is encrypted; nothing else on the system is affected).
++inline constexpr const char *kInterfaceName = "wsikev2";
++inline constexpr uint32_t kIfId = 0x57534b32;  // "WSK2"
++inline constexpr int kInterfaceMtu = 1400;
++
++// All files live directly in /run as /run/charon.windscribe.*: Ubuntu's AppArmor profiles for charon
++// and charon-systemd allow "/run/charon.* rw", so these paths work even where the profile enforces.
++inline constexpr const char *kDefaultPathPrefix = "/run/charon.windscribe";
++
++struct DaemonPaths {
++    std::string confFile;     // generated strongswan.conf
++    std::string viciSocket;   // unix socket path (without the unix:// prefix)
++    std::string resolvFile;   // where the resolve plugin writes the server-pushed DNS servers
++    std::string logFile;      // charon log
++    std::string pidFile;      // pid of the charon we spawned
++};
++DaemonPaths makeDaemonPaths(const std::string &prefix = kDefaultPathPrefix);
++
++std::string buildStrongswanConf(const DaemonPaths &paths);
++
++struct ConnParams {
++    std::string remoteId;   // server hostname; must match the server certificate
++    std::string serverIp;   // IPv4 address we dial (no DNS lookup inside charon)
++    std::string username;   // EAP identity
++};
++vici::Section buildLoadConnMessage(const ConnParams &params);
++vici::Section buildLoadSharedMessage(const std::string &username, const std::string &password);
++vici::Section buildLoadCaCertMessage(const std::string &pemCert);
++vici::Section buildInitiateMessage();
++vici::Section buildTerminateMessage();
++vici::Section buildListSasMessage();
++
++// Parameter validation for values that come from the (unprivileged) client.
++bool isValidRemoteId(const std::string &hostname);
++bool isValidCredential(const std::string &value);
++
++// Splits a PEM bundle into individual "-----BEGIN CERTIFICATE----- ... -----END CERTIFICATE-----" blocks.
++std::vector<std::string> splitPemCertificates(const std::string &bundle);
++// System CA bundle locations across Debian/Ubuntu, Fedora/RHEL, openSUSE and Arch.
++const std::vector<std::string> &caBundleCandidates();
++// strongSwan charon binary locations across distros (charon-systemd preferred; see .cpp).
++const std::vector<std::string> &charonCandidates();
++
++// "nameserver X" lines (IPv4 only, validated) from a resolv.conf-format file.
++std::vector<std::string> parseNameservers(const std::string &resolvConf);
++
++// Parses `ip -4 route get <ip>` output: "<ip> via <gw> dev <dev> src ..." or "<ip> dev <dev> src ...".
++bool parseRouteGet(const std::string &output, std::string &gateway, std::string &device);
++
++enum class SaState { None, Connecting, Established };
++struct SaInfo {
++    SaState state = SaState::None;
++    bool childInstalled = false;
++    std::string virtualIp;     // first IPv4 local-vip
++    uint64_t bytesIn = 0;
++    uint64_t bytesOut = 0;
++};
++// Interprets the list-sa events returned for our connection.
++SaInfo parseListSaEvents(const std::vector<vici::Section> &events);
++
++enum class FailureKind { Unknown, Authentication, ServerCertificate, Unreachable };
++// Classifies a failed attempt from charon's log text.
++FailureKind classifyFailure(const std::string &charonLog);
++
++} // namespace ikev2
+diff --git a/src/helper/linux/ikev2/ikev2_controller.cpp b/src/helper/linux/ikev2/ikev2_controller.cpp
+new file mode 100644
+index 00000000..1a8c58a8
+--- /dev/null
++++ b/src/helper/linux/ikev2/ikev2_controller.cpp
+@@ -0,0 +1,572 @@
++#include "ikev2_controller.h"
++
++#include <cerrno>
++#include <climits>
++#include <csignal>
++#include <filesystem>
++#include <sys/stat.h>
++#include <thread>
++#include <unistd.h>
++#include <spdlog/spdlog.h>
++
++#include "../../common/io_posix.h"
++#include "../../common/spawn_posix.h"
++#include "../../common/validation_posix.h"
++#include "../utils.h"
++
++namespace {
++
++constexpr int kViciTimeoutMs = 3000;
++constexpr int kCharonStartTimeoutMs = 10000;
++// After initiate the IKE SA appears within milliseconds; give it a little slack before treating
++// "no SA" as a failure.
++constexpr auto kNoSaGrace = std::chrono::seconds(3);
++
++std::string ifIdString()
++{
++    return std::to_string(ikev2::kIfId);
++}
++
++std::string resolvedPath(const std::string &path)
++{
++    char buf[PATH_MAX];
++    const ssize_t n = readlink(path.c_str(), buf, sizeof(buf) - 1);
++    if (n <= 0) {
++        return std::string();
++    }
++    buf[n] = '\0';
++    return std::string(buf);
++}
++
++bool isExecutable(const std::string &path)
++{
++    struct stat st;
++    return stat(path.c_str(), &st) == 0 && S_ISREG(st.st_mode) && access(path.c_str(), X_OK) == 0;
++}
++
++bool interfaceExists()
++{
++    std::string out;
++    return Utils::executeCommand("ip", {"link", "show", "dev", ikev2::kInterfaceName}, &out) == 0;
++}
++
++std::string findCharon()
++{
++    for (const auto &candidate : ikev2::charonCandidates()) {
++        if (isExecutable(candidate)) {
++            return candidate;
++        }
++    }
++    return std::string();
++}
++
++// True if pid is a running charon binary we know about (guards against killing a recycled pid).
++bool isCharonProcess(pid_t pid)
++{
++    if (pid <= 0 || kill(pid, 0) != 0) {
++        return false;
++    }
++    const std::string exe = resolvedPath("/proc/" + std::to_string(pid) + "/exe");
++    if (exe.empty()) {
++        return false;
++    }
++    std::error_code ec;
++    for (const auto &candidate : ikev2::charonCandidates()) {
++        const auto canonical = std::filesystem::canonical(candidate, ec);
++        if (!ec && canonical.string() == exe) {
++            return true;
++        }
++    }
++    return false;
++}
++
++} // namespace
++
++Ikev2Controller::Ikev2Controller() : paths_(ikev2::makeDaemonPaths())
++{
++}
++
++Ikev2Controller::~Ikev2Controller()
++{
++}
++
++bool Ikev2Controller::runCommand(const std::vector<std::string> &argv, std::string *output)
++{
++    if (argv.empty()) {
++        return false;
++    }
++    std::string out;
++    const std::vector<std::string> args(argv.begin() + 1, argv.end());
++    const int rc = Utils::executeCommand(argv.front(), args, &out);
++    if (output != nullptr) {
++        *output = out;
++    }
++    if (rc != 0) {
++        std::string line = argv.front();
++        for (const auto &a : args) {
++            line += " " + a;
++        }
++        spdlog::warn("IKEv2: \"{}\" failed ({}): {}", line, rc, out);
++        return false;
++    }
++    return true;
++}
++
++bool Ikev2Controller::start(const std::string &remoteId, const std::string &serverIp, const std::string &username,
++                            const std::string &password, Ikev2ErrorCode &error)
++{
++    std::lock_guard<std::mutex> lock(mutex_);
++    error = kIkev2ErrorSetup;
++
++    stopLocked();
++
++    if (!ikev2::isValidRemoteId(remoteId) || !Validation::isValidIpAddress(serverIp) ||
++        serverIp.find(':') != std::string::npos || !ikev2::isValidCredential(username) ||
++        !ikev2::isValidCredential(password)) {
++        spdlog::error("IKEv2: invalid connection parameters");
++        return false;
++    }
++
++    const std::string charonPath = findCharon();
++    if (charonPath.empty()) {
++        spdlog::error("IKEv2: strongSwan charon not found. Install the strongswan-charon (or charon-systemd) "
++                      "and libcharon-extra-plugins packages.");
++        error = kIkev2ErrorCharonMissing;
++        return false;
++    }
++
++    IO::removeFile(paths_.viciSocket);
++    IO::removeFile(paths_.logFile);
++    if (!IO::writeFile(paths_.confFile, ikev2::buildStrongswanConf(paths_), 0600) ||
++        !IO::writeFile(paths_.resolvFile, std::string(), 0600)) {
++        spdlog::error("IKEv2: cannot write charon configuration");
++        return false;
++    }
++
++    serverIp_ = serverIp;
++    if (!createInterface(serverIp)) {
++        stopLocked();
++        return false;
++    }
++
++    if (!startCharon(charonPath)) {
++        stopLocked();
++        return false;
++    }
++
++    if (!loadCaCertificates()) {
++        stopLocked();
++        return false;
++    }
++
++    std::string errmsg;
++    vici::Section response;
++    if (!vici_.request("load-shared", ikev2::buildLoadSharedMessage(username, password), response, kViciTimeoutMs) ||
++        !vici::Client::isSuccess(response, &errmsg)) {
++        spdlog::error("IKEv2: load-shared failed: {}", errmsg);
++        stopLocked();
++        return false;
++    }
++
++    ikev2::ConnParams params;
++    params.remoteId = remoteId;
++    params.serverIp = serverIp;
++    params.username = username;
++    if (!vici_.request("load-conn", ikev2::buildLoadConnMessage(params), response, kViciTimeoutMs) ||
++        !vici::Client::isSuccess(response, &errmsg)) {
++        spdlog::error("IKEv2: load-conn failed: {}", errmsg);
++        stopLocked();
++        return false;
++    }
++
++    if (!vici_.request("initiate", ikev2::buildInitiateMessage(), response, kViciTimeoutMs) ||
++        !vici::Client::isSuccess(response, &errmsg)) {
++        spdlog::error("IKEv2: initiate failed: {}", errmsg);
++        stopLocked();
++        return false;
++    }
++
++    spdlog::info("IKEv2: connecting to {} ({}) using {}", remoteId, serverIp, charonPath);
++    started_ = true;
++    everEstablished_ = false;
++    lastError_ = kIkev2ErrorNone;
++    initiatedAt_ = std::chrono::steady_clock::now();
++    error = kIkev2ErrorNone;
++    return true;
++}
++
++bool Ikev2Controller::createInterface(const std::string &serverIp)
++{
++    deleteInterface();  // stale leftover from an earlier attempt
++
++    // Kernels >= 5.x accept an XFRM interface without a lower device; older iproute2 insists on one,
++    // so retry with the device that currently routes to the server.
++    if (!runCommand({"ip", "link", "add", ikev2::kInterfaceName, "type", "xfrm", "if_id", ifIdString()})) {
++        std::string out, gw, dev;
++        runCommand({"ip", "-4", "route", "get", serverIp}, &out);
++        if (!ikev2::parseRouteGet(out, gw, dev) || !Validation::isValidInterfaceName(dev) ||
++            !runCommand({"ip", "link", "add", ikev2::kInterfaceName, "type", "xfrm", "dev", dev, "if_id", ifIdString()})) {
++            spdlog::error("IKEv2: cannot create the XFRM interface (kernel without CONFIG_XFRM_INTERFACE?)");
++            return false;
++        }
++    }
++    if (!runCommand({"ip", "link", "set", "dev", ikev2::kInterfaceName, "mtu", std::to_string(ikev2::kInterfaceMtu), "up"})) {
++        deleteInterface();
++        return false;
++    }
++    return true;
++}
++
++void Ikev2Controller::deleteInterface()
++{
++    if (interfaceExists()) {
++        runCommand({"ip", "link", "delete", ikev2::kInterfaceName});
++    }
++}
++
++bool Ikev2Controller::startCharon(const std::string &charonPath)
++{
++    Spawn::Options opts;
++    opts.cwd = "/";
++    opts.extraEnv = {{"STRONGSWAN_CONF", paths_.confFile}};
++    pid_t pid = 0;
++    if (!Spawn::spawnDetached(charonPath, {}, opts, &pid)) {
++        spdlog::error("IKEv2: failed to launch {}", charonPath);
++        return false;
++    }
++    charonPid_ = pid;
++    if (pid > 0) {
++        IO::writeFile(paths_.pidFile, std::to_string(pid) + "\n", 0600);
++    }
++
++    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(kCharonStartTimeoutMs);
++    while (std::chrono::steady_clock::now() < deadline) {
++        if (charonPid_ > 0 && kill(charonPid_, 0) != 0) {
++            spdlog::error("IKEv2: charon exited during startup; log: {}", paths_.logFile);
++            charonPid_ = 0;
++            return false;
++        }
++        if (vici_.connect(paths_.viciSocket, 500)) {
++            return true;
++        }
++        std::this_thread::sleep_for(std::chrono::milliseconds(100));
++    }
++    spdlog::error("IKEv2: charon did not open its control socket in time");
++    return false;
++}
++
++bool Ikev2Controller::connectVici(int timeoutMs)
++{
++    return vici_.isConnected() || vici_.connect(paths_.viciSocket, timeoutMs);
++}
++
++bool Ikev2Controller::loadCaCertificates()
++{
++    for (const auto &bundlePath : ikev2::caBundleCandidates()) {
++        std::string bundle;
++        if (!IO::readFile(bundlePath, bundle)) {
++            continue;
++        }
++        const auto certs = ikev2::splitPemCertificates(bundle);
++        std::size_t loaded = 0;
++        for (const auto &cert : certs) {
++            vici::Section response;
++            if (!vici_.request("load-cert", ikev2::buildLoadCaCertMessage(cert), response, kViciTimeoutMs)) {
++                spdlog::error("IKEv2: lost the charon control socket while loading CA certificates");
++                return false;
++            }
++            // Individual certificates may legitimately be rejected (e.g. algorithms the openssl plugin
++            // can't parse); the bundle as a whole must still yield trust anchors.
++            if (vici::Client::isSuccess(response)) {
++                ++loaded;
++            }
++        }
++        spdlog::info("IKEv2: loaded {} of {} CA certificates from {}", loaded, certs.size(), bundlePath);
++        if (loaded > 0) {
++            return true;
++        }
++    }
++    spdlog::error("IKEv2: no usable system CA bundle found; cannot verify the server certificate");
++    return false;
++}
++
++void Ikev2Controller::status(Ikev2ServiceState &state, Ikev2ErrorCode &error, std::string &virtualIp,
++                             std::vector<std::string> &dnsServers, unsigned long long &bytesIn,
++                             unsigned long long &bytesOut)
++{
++    std::lock_guard<std::mutex> lock(mutex_);
++    state = kIkev2StateNone;
++    error = kIkev2ErrorNone;
++    virtualIp.clear();
++    dnsServers.clear();
++    bytesIn = bytesOut = 0;
++
++    if (!started_) {
++        if (lastError_ != kIkev2ErrorNone) {
++            state = kIkev2StateError;
++            error = lastError_;
++        }
++        return;
++    }
++
++    if (!isCharonAlive()) {
++        spdlog::error("IKEv2: charon is no longer running");
++        setError(kIkev2ErrorTunnelLost);
++        state = kIkev2StateError;
++        error = lastError_;
++        return;
++    }
++
++    std::vector<vici::Section> events;
++    vici::Section response;
++    bool ok = connectVici(kViciTimeoutMs) &&
++              vici_.streamedRequest("list-sas", "list-sa", ikev2::buildListSasMessage(), events, response, kViciTimeoutMs);
++    if (!ok) {
++        // One reconnect attempt: the socket may simply have been dropped.
++        vici_.close();
++        ok = connectVici(kViciTimeoutMs) &&
++             vici_.streamedRequest("list-sas", "list-sa", ikev2::buildListSasMessage(), events, response, kViciTimeoutMs);
++    }
++    if (!ok) {
++        spdlog::error("IKEv2: cannot query charon");
++        setError(kIkev2ErrorSetup);
++        state = kIkev2StateError;
++        error = lastError_;
++        return;
++    }
++
++    const ikev2::SaInfo info = ikev2::parseListSaEvents(events);
++    if (info.state == ikev2::SaState::Established && info.childInstalled && !info.virtualIp.empty()) {
++        if (!everEstablished_) {
++            spdlog::info("IKEv2: tunnel established, virtual IP {}", info.virtualIp);
++        }
++        everEstablished_ = true;
++        state = kIkev2StateConnected;
++        virtualIp = info.virtualIp;
++        std::string resolv;
++        if (IO::readFile(paths_.resolvFile, resolv)) {
++            dnsServers = ikev2::parseNameservers(resolv);
++        }
++        bytesIn = info.bytesIn;
++        bytesOut = info.bytesOut;
++        return;
++    }
++
++    if (info.state != ikev2::SaState::None) {
++        // Still negotiating (or established while the CHILD_SA is being installed / rekeyed).
++        state = everEstablished_ ? kIkev2StateConnected : kIkev2StateConnecting;
++        if (everEstablished_) {
++            virtualIp = info.virtualIp;
++            std::string resolv;
++            if (IO::readFile(paths_.resolvFile, resolv)) {
++                dnsServers = ikev2::parseNameservers(resolv);
++            }
++            bytesIn = info.bytesIn;
++            bytesOut = info.bytesOut;
++        }
++        return;
++    }
++
++    if (!everEstablished_ && std::chrono::steady_clock::now() - initiatedAt_ < kNoSaGrace) {
++        state = kIkev2StateConnecting;
++        return;
++    }
++
++    // The SA is gone: either the attempt failed or an established tunnel dropped (DPD, server delete).
++    setError(everEstablished_ ? kIkev2ErrorTunnelLost : classifyFromLog());
++    spdlog::warn("IKEv2: no IKE SA (error {})", static_cast<int>(lastError_));
++    state = kIkev2StateError;
++    error = lastError_;
++}
++
++Ikev2ErrorCode Ikev2Controller::classifyFromLog() const
++{
++    std::string log;
++    IO::readFile(paths_.logFile, log);
++    switch (ikev2::classifyFailure(log)) {
++    case ikev2::FailureKind::Authentication:
++        return kIkev2ErrorAuth;
++    case ikev2::FailureKind::ServerCertificate:
++        return kIkev2ErrorServerCert;
++    case ikev2::FailureKind::Unreachable:
++        return kIkev2ErrorUnreachable;
++    case ikev2::FailureKind::Unknown:
++    default:
++        return kIkev2ErrorUnknown;
++    }
++}
++
++void Ikev2Controller::setError(Ikev2ErrorCode error)
++{
++    lastError_ = error;
++}
++
++bool Ikev2Controller::configureNetwork(const std::vector<std::string> &dnsServers, const std::string &dnsScript)
++{
++    std::lock_guard<std::mutex> lock(mutex_);
++    if (!started_ || !everEstablished_) {
++        spdlog::error("IKEv2: configureNetwork called without an established tunnel");
++        return false;
++    }
++
++    for (const auto &dns : dnsServers) {
++        if (!Validation::isValidIpAddress(dns)) {
++            spdlog::error("IKEv2: invalid DNS server \"{}\"", dns);
++            return false;
++        }
++    }
++
++    // Keep the server reachable outside the tunnel (the encrypted packets themselves), then send
++    // everything else into the XFRM interface. 0/1 + 128/1 override the default route without
++    // replacing it, exactly like OpenVPN's redirect-gateway def1.
++    if (routeUndo_.empty()) {
++        std::string out, gw, dev;
++        if (!runCommand({"ip", "-4", "route", "get", serverIp_}, &out) || !ikev2::parseRouteGet(out, gw, dev) ||
++            dev == ikev2::kInterfaceName || !Validation::isValidInterfaceName(dev)) {
++            spdlog::error("IKEv2: cannot determine the route to the server: {}", out);
++            return false;
++        }
++        std::vector<std::string> hostRoute = {"ip", "-4", "route", "replace", serverIp_ + "/32"};
++        if (!gw.empty()) {
++            hostRoute.insert(hostRoute.end(), {"via", gw});
++        }
++        hostRoute.insert(hostRoute.end(), {"dev", dev});
++        if (!runCommand(hostRoute)) {
++            return false;
++        }
++        routeUndo_.push_back({"ip", "-4", "route", "delete", serverIp_ + "/32", "dev", dev});
++
++        for (const char *net : {"0.0.0.0/1", "128.0.0.0/1"}) {
++            if (!runCommand({"ip", "-4", "route", "replace", net, "dev", ikev2::kInterfaceName})) {
++                return false;
++            }
++            routeUndo_.push_back({"ip", "-4", "route", "delete", net, "dev", ikev2::kInterfaceName});
++        }
++    }
++
++    if (!dnsServers.empty() && !dnsScript.empty()) {
++        if (dnsApplied_) {
++            applyDnsScript(false);
++        }
++        dnsScript_ = dnsScript;
++        dnsScriptEnv_.clear();
++        // Same contract as the WireGuard adapter: the scripts treat the interface like a non-OpenVPN
++        // tunnel device and route all DNS lookups to it.
++        dnsScriptEnv_.push_back("is_wireguard=1");
++        dnsScriptEnv_.push_back(std::string("dev=") + ikev2::kInterfaceName);
++        dnsScriptEnv_.push_back("foreign_option_0=dhcp-option DOMAIN-ROUTE .");
++        for (std::size_t i = 0; i < dnsServers.size(); ++i) {
++            dnsScriptEnv_.push_back("foreign_option_" + std::to_string(i + 1) + "=dhcp-option DNS " + dnsServers[i]);
++        }
++        applyDnsScript(true);
++    }
++    return true;
++}
++
++void Ikev2Controller::applyDnsScript(bool up)
++{
++    if (dnsScript_.empty()) {
++        return;
++    }
++    if (access(dnsScript_.c_str(), X_OK) != 0) {
++        std::error_code ec;
++        std::filesystem::permissions(dnsScript_,
++                                     std::filesystem::perms::owner_exec | std::filesystem::perms::group_exec |
++                                         std::filesystem::perms::others_exec,
++                                     std::filesystem::perm_options::add, ec);
++    }
++    std::vector<std::string> argv = {"env", up ? "script_type=up" : "script_type=down"};
++    argv.insert(argv.end(), dnsScriptEnv_.begin(), dnsScriptEnv_.end());
++    argv.push_back(dnsScript_);
++    const bool ok = runCommand(argv);
++    if (up) {
++        dnsApplied_ = ok;
++    } else {
++        dnsApplied_ = false;
++    }
++}
++
++bool Ikev2Controller::stop()
++{
++    std::lock_guard<std::mutex> lock(mutex_);
++    const bool ok = stopLocked();
++    lastError_ = kIkev2ErrorNone;
++    return ok;
++}
++
++bool Ikev2Controller::stopLocked()
++{
++    if (dnsApplied_) {
++        applyDnsScript(false);
++    }
++    dnsScript_.clear();
++    dnsScriptEnv_.clear();
++
++    for (auto it = routeUndo_.rbegin(); it != routeUndo_.rend(); ++it) {
++        runCommand(*it);
++    }
++    routeUndo_.clear();
++
++    if (charonPid_ > 0 || vici_.isConnected()) {
++        vici::Section response;
++        if (connectVici(1000)) {
++            vici_.request("terminate", ikev2::buildTerminateMessage(), response, kViciTimeoutMs);
++        }
++    }
++    vici_.close();
++    killCharon();
++    deleteInterface();
++
++    IO::removeFile(paths_.viciSocket);
++    IO::removeFile(paths_.pidFile);
++    IO::removeFile(paths_.resolvFile);
++
++    started_ = false;
++    everEstablished_ = false;
++    serverIp_.clear();
++    return true;
++}
++
++bool Ikev2Controller::isCharonAlive() const
++{
++    return charonPid_ > 0 && kill(charonPid_, 0) == 0;
++}
++
++void Ikev2Controller::killCharon()
++{
++    if (charonPid_ <= 0) {
++        // Unknown pid (spawn could not report it): fall back to the pid file written by a previous start.
++        std::string content;
++        if (IO::readFile(paths_.pidFile, content)) {
++            try {
++                charonPid_ = static_cast<pid_t>(std::stol(content));
++            } catch (...) {
++                charonPid_ = 0;
++            }
++        }
++    }
++    if (charonPid_ > 0 && isCharonProcess(charonPid_)) {
++        kill(charonPid_, SIGTERM);  // charon deletes its SAs and policies on SIGTERM
++        for (int i = 0; i < 50 && kill(charonPid_, 0) == 0; ++i) {
++            std::this_thread::sleep_for(std::chrono::milliseconds(100));
++        }
++        if (kill(charonPid_, 0) == 0) {
++            spdlog::warn("IKEv2: charon did not exit, sending SIGKILL");
++            kill(charonPid_, SIGKILL);
++        }
++    }
++    charonPid_ = 0;
++}
++
++void Ikev2Controller::cleanupStale()
++{
++    std::lock_guard<std::mutex> lock(mutex_);
++    struct stat st;
++    if (lstat(paths_.pidFile.c_str(), &st) == 0) {
++        spdlog::info("IKEv2: cleaning up after a previous helper instance");
++        killCharon();
++        IO::removeFile(paths_.pidFile);
++    }
++    // Routes pointing into the interface disappear together with it.
++    deleteInterface();
++}
+diff --git a/src/helper/linux/ikev2/ikev2_controller.h b/src/helper/linux/ikev2/ikev2_controller.h
+new file mode 100644
+index 00000000..d84adf9a
+--- /dev/null
++++ b/src/helper/linux/ikev2/ikev2_controller.h
+@@ -0,0 +1,77 @@
++#pragma once
++
++#include <chrono>
++#include <mutex>
++#include <string>
++#include <vector>
++#include <sys/types.h>
++
++#include "../../common/helper_commands.h"
++#include "ikev2_config.h"
++#include "vici_client.h"
++
++// Runs Windscribe IKEv2 connections on Linux with a private strongSwan charon instance:
++//
++//  start()            creates the XFRM interface, spawns charon with a generated strongswan.conf,
++//                     loads the system CA bundle + EAP credentials + connection over VICI, and starts
++//                     the connection without blocking.
++//  status()           polls charon (list-sas) and reports connecting / connected (with the virtual IP,
++//                     the server-pushed DNS servers and traffic counters) / error (with a reason).
++//  configureNetwork() once connected: routes 0/1 + 128/1 into the XFRM interface, pins the server
++//                     address to the pre-VPN gateway, and applies DNS through the app's DNS scripts
++//                     (the same mechanism WireGuard uses).
++//  stop()             undoes everything start()/configureNetwork() did. Safe to call at any time.
++//
++// Only one connection exists at a time. All public methods are serialized by an internal mutex.
++class Ikev2Controller
++{
++public:
++    static Ikev2Controller &instance()
++    {
++        static Ikev2Controller controller;
++        return controller;
++    }
++
++    bool start(const std::string &remoteId, const std::string &serverIp, const std::string &username,
++               const std::string &password, Ikev2ErrorCode &error);
++    void status(Ikev2ServiceState &state, Ikev2ErrorCode &error, std::string &virtualIp,
++                std::vector<std::string> &dnsServers, unsigned long long &bytesIn, unsigned long long &bytesOut);
++    bool configureNetwork(const std::vector<std::string> &dnsServers, const std::string &dnsScript);
++    bool stop();
++
++    // Called once at helper start: removes a charon / interface left behind by a helper crash.
++    void cleanupStale();
++
++private:
++    Ikev2Controller();
++    ~Ikev2Controller();
++
++    bool stopLocked();
++    bool startCharon(const std::string &charonPath);
++    bool connectVici(int timeoutMs);
++    bool loadCaCertificates();
++    bool createInterface(const std::string &serverIp);
++    void deleteInterface();
++    void killCharon();
++    bool isCharonAlive() const;
++    bool runCommand(const std::vector<std::string> &argv, std::string *output = nullptr);
++    void setError(Ikev2ErrorCode error);
++    Ikev2ErrorCode classifyFromLog() const;
++    void applyDnsScript(bool up);
++
++    std::mutex mutex_;
++    ikev2::DaemonPaths paths_;
++    vici::Client vici_;
++    pid_t charonPid_ = 0;
++    bool started_ = false;
++    bool everEstablished_ = false;
++    Ikev2ErrorCode lastError_ = kIkev2ErrorNone;
++    std::string serverIp_;
++    std::chrono::steady_clock::time_point initiatedAt_;
++
++    // Undo lists for configureNetwork().
++    std::vector<std::vector<std::string>> routeUndo_;
++    std::string dnsScript_;
++    std::vector<std::string> dnsScriptEnv_;
++    bool dnsApplied_ = false;
++};
+diff --git a/src/helper/linux/ikev2/vici_client.cpp b/src/helper/linux/ikev2/vici_client.cpp
+new file mode 100644
+index 00000000..1de9d1e4
+--- /dev/null
++++ b/src/helper/linux/ikev2/vici_client.cpp
+@@ -0,0 +1,279 @@
++#include "vici_client.h"
++
++#include <cerrno>
++#include <chrono>
++#include <cstring>
++#include <fcntl.h>
++#include <poll.h>
++#include <sys/socket.h>
++#include <sys/un.h>
++#include <unistd.h>
++
++namespace vici {
++
++namespace {
++
++using Clock = std::chrono::steady_clock;
++
++int remainingMs(Clock::time_point deadline)
++{
++    const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - Clock::now()).count();
++    return left > 0 ? static_cast<int>(left) : 0;
++}
++
++bool waitFd(int fd, short events, Clock::time_point deadline)
++{
++    for (;;) {
++        struct pollfd pfd = {fd, events, 0};
++        const int rc = poll(&pfd, 1, remainingMs(deadline));
++        if (rc > 0) {
++            return (pfd.revents & (events | POLLHUP | POLLERR)) != 0;
++        }
++        if (rc == 0) {
++            return false;  // timeout
++        }
++        if (errno != EINTR) {
++            return false;
++        }
++    }
++}
++
++} // namespace
++
++Client::~Client()
++{
++    close();
++}
++
++bool Client::connect(const std::string &socketPath, int timeoutMs)
++{
++    close();
++    struct sockaddr_un addr;
++    memset(&addr, 0, sizeof(addr));
++    addr.sun_family = AF_UNIX;
++    if (socketPath.empty() || socketPath.size() >= sizeof(addr.sun_path)) {
++        return false;
++    }
++    memcpy(addr.sun_path, socketPath.c_str(), socketPath.size());
++
++    const int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
++    if (fd < 0) {
++        return false;
++    }
++    if (::connect(fd, reinterpret_cast<struct sockaddr *>(&addr), sizeof(addr)) != 0) {
++        if (errno != EINPROGRESS && errno != EAGAIN) {
++            ::close(fd);
++            return false;
++        }
++        const auto deadline = Clock::now() + std::chrono::milliseconds(timeoutMs);
++        if (!waitFd(fd, POLLOUT, deadline)) {
++            ::close(fd);
++            return false;
++        }
++        int err = 0;
++        socklen_t len = sizeof(err);
++        if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &len) != 0 || err != 0) {
++            ::close(fd);
++            return false;
++        }
++    }
++    fd_ = fd;
++    return true;
++}
++
++void Client::close()
++{
++    if (fd_ >= 0) {
++        ::close(fd_);
++        fd_ = -1;
++    }
++}
++
++bool Client::writeAll(const char *data, std::size_t len, int timeoutMs)
++{
++    const auto deadline = Clock::now() + std::chrono::milliseconds(timeoutMs);
++    std::size_t done = 0;
++    while (done < len) {
++        const ssize_t n = ::send(fd_, data + done, len - done, MSG_NOSIGNAL);
++        if (n > 0) {
++            done += static_cast<std::size_t>(n);
++            continue;
++        }
++        if (n < 0 && errno == EINTR) {
++            continue;
++        }
++        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
++            if (!waitFd(fd_, POLLOUT, deadline)) {
++                return false;
++            }
++            continue;
++        }
++        return false;
++    }
++    return true;
++}
++
++bool Client::readAll(char *data, std::size_t len, int timeoutMs)
++{
++    const auto deadline = Clock::now() + std::chrono::milliseconds(timeoutMs);
++    std::size_t done = 0;
++    while (done < len) {
++        const ssize_t n = ::recv(fd_, data + done, len - done, 0);
++        if (n > 0) {
++            done += static_cast<std::size_t>(n);
++            continue;
++        }
++        if (n == 0) {
++            return false;  // peer closed
++        }
++        if (errno == EINTR) {
++            continue;
++        }
++        if (errno == EAGAIN || errno == EWOULDBLOCK) {
++            if (!waitFd(fd_, POLLIN, deadline)) {
++                return false;
++            }
++            continue;
++        }
++        return false;
++    }
++    return true;
++}
++
++bool Client::sendPacket(const std::string &packet, int timeoutMs)
++{
++    if (fd_ < 0) {
++        return false;
++    }
++    const std::string data = frame(packet);
++    if (!writeAll(data.data(), data.size(), timeoutMs)) {
++        close();
++        return false;
++    }
++    return true;
++}
++
++bool Client::readPacket(Packet &packet, int timeoutMs)
++{
++    if (fd_ < 0) {
++        return false;
++    }
++    unsigned char hdr[4];
++    if (!readAll(reinterpret_cast<char *>(hdr), sizeof(hdr), timeoutMs)) {
++        close();
++        return false;
++    }
++    const std::size_t len = (static_cast<std::size_t>(hdr[0]) << 24) | (static_cast<std::size_t>(hdr[1]) << 16) |
++                            (static_cast<std::size_t>(hdr[2]) << 8) | hdr[3];
++    if (len == 0 || len > kMaxFrameSize) {
++        close();
++        return false;
++    }
++    std::string data(len, '\0');
++    if (!readAll(&data[0], len, timeoutMs)) {
++        close();
++        return false;
++    }
++    if (!decodePacket(data, packet)) {
++        close();
++        return false;
++    }
++    return true;
++}
++
++bool Client::request(const std::string &command, const Section &args, Section &response, int timeoutMs)
++{
++    std::string packet;
++    if (!encodePacket(PacketType::CmdRequest, command, &args, packet) || !sendPacket(packet, timeoutMs)) {
++        return false;
++    }
++    const auto deadline = Clock::now() + std::chrono::milliseconds(timeoutMs);
++    for (;;) {
++        Packet p;
++        if (!readPacket(p, remainingMs(deadline))) {
++            return false;
++        }
++        if (p.type == PacketType::Event) {
++            continue;  // not registered for anything here, but tolerate it
++        }
++        if (p.type == PacketType::CmdResponse) {
++            response = std::move(p.message);
++            return true;
++        }
++        return false;  // CmdUnknown or a protocol violation
++    }
++}
++
++bool Client::registerEvent(PacketType type, const std::string &eventName, int timeoutMs)
++{
++    std::string packet;
++    if (!encodePacket(type, eventName, nullptr, packet) || !sendPacket(packet, timeoutMs)) {
++        return false;
++    }
++    const auto deadline = Clock::now() + std::chrono::milliseconds(timeoutMs);
++    for (;;) {
++        Packet p;
++        if (!readPacket(p, remainingMs(deadline))) {
++            return false;
++        }
++        if (p.type == PacketType::Event) {
++            continue;
++        }
++        return p.type == PacketType::EventConfirm;
++    }
++}
++
++bool Client::streamedRequest(const std::string &command, const std::string &eventName, const Section &args,
++                             std::vector<Section> &events, Section &response, int timeoutMs)
++{
++    events.clear();
++    const auto deadline = Clock::now() + std::chrono::milliseconds(timeoutMs);
++    if (!registerEvent(PacketType::EventRegister, eventName, remainingMs(deadline))) {
++        return false;
++    }
++
++    std::string packet;
++    if (!encodePacket(PacketType::CmdRequest, command, &args, packet) || !sendPacket(packet, remainingMs(deadline))) {
++        return false;
++    }
++    bool ok = false;
++    for (;;) {
++        Packet p;
++        if (!readPacket(p, remainingMs(deadline))) {
++            return false;
++        }
++        if (p.type == PacketType::Event) {
++            if (p.name == eventName) {
++                events.push_back(std::move(p.message));
++            }
++            continue;
++        }
++        if (p.type == PacketType::CmdResponse) {
++            response = std::move(p.message);
++            ok = true;
++        }
++        break;
++    }
++    if (!ok) {
++        return false;
++    }
++    // A failed unregister only matters for later requests on this connection; drop it so the next
++    // user reconnects cleanly instead of reading stale events.
++    if (!registerEvent(PacketType::EventUnregister, eventName, remainingMs(deadline))) {
++        close();
++    }
++    return true;
++}
++
++bool Client::isSuccess(const Section &response, std::string *errmsg)
++{
++    const std::string *success = response.get("success");
++    const bool ok = success != nullptr && *success == "yes";
++    if (!ok && errmsg != nullptr) {
++        const std::string *msg = response.get("errmsg");
++        *errmsg = msg ? *msg : std::string("(no error message)");
++    }
++    return ok;
++}
++
++} // namespace vici
+diff --git a/src/helper/linux/ikev2/vici_client.h b/src/helper/linux/ikev2/vici_client.h
+new file mode 100644
+index 00000000..4fa5bcf1
+--- /dev/null
++++ b/src/helper/linux/ikev2/vici_client.h
+@@ -0,0 +1,45 @@
++#pragma once
++
++#include <string>
++#include <vector>
++
++#include "vici_message.h"
++
++namespace vici {
++
++// Blocking VICI client over a unix stream socket. Every read and write is bounded by a timeout so a
++// wedged charon can never hang the helper's command thread. Not thread-safe; one instance per user.
++class Client {
++public:
++    Client() = default;
++    ~Client();
++    Client(const Client &) = delete;
++    Client &operator=(const Client &) = delete;
++
++    bool connect(const std::string &socketPath, int timeoutMs);
++    void close();
++    bool isConnected() const { return fd_ >= 0; }
++
++    // Sends a command and waits for its CMD_RESPONSE. Returns false on transport errors or when charon
++    // answers CMD_UNKNOWN. A response carrying success=no is still returned as true; the caller checks
++    // it (see isSuccess) because charon puts the reason in errmsg.
++    bool request(const std::string &command, const Section &args, Section &response, int timeoutMs);
++
++    // For commands that stream their results as events (e.g. list-sas -> list-sa): registers for
++    // eventName, issues the command, collects every event until the response, then unregisters.
++    bool streamedRequest(const std::string &command, const std::string &eventName, const Section &args,
++                         std::vector<Section> &events, Section &response, int timeoutMs);
++
++    static bool isSuccess(const Section &response, std::string *errmsg = nullptr);
++
++private:
++    bool sendPacket(const std::string &packet, int timeoutMs);
++    bool readPacket(Packet &packet, int timeoutMs);
++    bool writeAll(const char *data, std::size_t len, int timeoutMs);
++    bool readAll(char *data, std::size_t len, int timeoutMs);
++    bool registerEvent(PacketType type, const std::string &eventName, int timeoutMs);
++
++    int fd_ = -1;
++};
++
++} // namespace vici
+diff --git a/src/helper/linux/ikev2/vici_message.cpp b/src/helper/linux/ikev2/vici_message.cpp
+new file mode 100644
+index 00000000..a243fe36
+--- /dev/null
++++ b/src/helper/linux/ikev2/vici_message.cpp
+@@ -0,0 +1,336 @@
++#include "vici_message.h"
++
++namespace vici {
++
++Section &Section::add(const std::string &key, const std::string &value)
++{
++    Element e;
++    e.kind = Element::Kind::KeyValue;
++    e.name = key;
++    e.value = value;
++    elements_.push_back(std::move(e));
++    return *this;
++}
++
++Section &Section::addList(const std::string &key, const std::vector<std::string> &items)
++{
++    Element e;
++    e.kind = Element::Kind::List;
++    e.name = key;
++    e.items = items;
++    elements_.push_back(std::move(e));
++    return *this;
++}
++
++Section &Section::addSection(const std::string &name, const Section &section)
++{
++    Element e;
++    e.kind = Element::Kind::Section;
++    e.name = name;
++    e.sub.push_back(section);
++    elements_.push_back(std::move(e));
++    return *this;
++}
++
++const std::string *Section::get(const std::string &key) const
++{
++    for (const auto &e : elements_) {
++        if (e.kind == Element::Kind::KeyValue && e.name == key) {
++            return &e.value;
++        }
++    }
++    return nullptr;
++}
++
++const std::vector<std::string> *Section::list(const std::string &key) const
++{
++    for (const auto &e : elements_) {
++        if (e.kind == Element::Kind::List && e.name == key) {
++            return &e.items;
++        }
++    }
++    return nullptr;
++}
++
++const Section *Section::section(const std::string &name) const
++{
++    for (const auto &e : elements_) {
++        if (e.kind == Element::Kind::Section && e.name == name && !e.sub.empty()) {
++            return &e.sub.front();
++        }
++    }
++    return nullptr;
++}
++
++std::vector<std::pair<std::string, const Section *>> Section::sections() const
++{
++    std::vector<std::pair<std::string, const Section *>> result;
++    for (const auto &e : elements_) {
++        if (e.kind == Element::Kind::Section && !e.sub.empty()) {
++            result.emplace_back(e.name, &e.sub.front());
++        }
++    }
++    return result;
++}
++
++namespace {
++
++bool putName(std::string &out, const std::string &name)
++{
++    if (name.size() > 255) {
++        return false;
++    }
++    out.push_back(static_cast<char>(name.size()));
++    out += name;
++    return true;
++}
++
++bool putValue(std::string &out, const std::string &value)
++{
++    if (value.size() > 0xFFFF) {
++        return false;
++    }
++    out.push_back(static_cast<char>((value.size() >> 8) & 0xFF));
++    out.push_back(static_cast<char>(value.size() & 0xFF));
++    out += value;
++    return true;
++}
++
++bool encodeElements(const std::vector<Element> &elements, std::string &out, int depth)
++{
++    // charon rejects deeper nesting anyway; this also bounds our own recursion.
++    if (depth > 16) {
++        return false;
++    }
++    for (const auto &e : elements) {
++        switch (e.kind) {
++        case Element::Kind::KeyValue:
++            out.push_back(static_cast<char>(kKeyValue));
++            if (!putName(out, e.name) || !putValue(out, e.value)) {
++                return false;
++            }
++            break;
++        case Element::Kind::List:
++            out.push_back(static_cast<char>(kListStart));
++            if (!putName(out, e.name)) {
++                return false;
++            }
++            for (const auto &item : e.items) {
++                out.push_back(static_cast<char>(kListItem));
++                if (!putValue(out, item)) {
++                    return false;
++                }
++            }
++            out.push_back(static_cast<char>(kListEnd));
++            break;
++        case Element::Kind::Section:
++            if (e.sub.size() != 1) {
++                return false;
++            }
++            out.push_back(static_cast<char>(kSectionStart));
++            if (!putName(out, e.name)) {
++                return false;
++            }
++            if (!encodeElements(e.sub.front().elements(), out, depth + 1)) {
++                return false;
++            }
++            out.push_back(static_cast<char>(kSectionEnd));
++            break;
++        }
++    }
++    return true;
++}
++
++class Reader {
++public:
++    Reader(const std::string &data, std::size_t offset) : data_(data), pos_(offset) {}
++
++    bool atEnd() const { return pos_ >= data_.size(); }
++
++    bool byte(uint8_t &b)
++    {
++        if (pos_ + 1 > data_.size()) {
++            return false;
++        }
++        b = static_cast<uint8_t>(data_[pos_++]);
++        return true;
++    }
++
++    bool name(std::string &s)
++    {
++        uint8_t len;
++        if (!byte(len) || pos_ + len > data_.size()) {
++            return false;
++        }
++        s.assign(data_, pos_, len);
++        pos_ += len;
++        return true;
++    }
++
++    bool value(std::string &s)
++    {
++        uint8_t hi, lo;
++        if (!byte(hi) || !byte(lo)) {
++            return false;
++        }
++        const std::size_t len = (static_cast<std::size_t>(hi) << 8) | lo;
++        if (pos_ + len > data_.size()) {
++            return false;
++        }
++        s.assign(data_, pos_, len);
++        pos_ += len;
++        return true;
++    }
++
++private:
++    const std::string &data_;
++    std::size_t pos_;
++};
++
++// Parses elements until SECTION_END (when inSection) or end of data (top level).
++bool decodeElements(Reader &r, Section &out, bool inSection, int depth)
++{
++    if (depth > 16) {
++        return false;
++    }
++    while (!r.atEnd()) {
++        uint8_t type;
++        if (!r.byte(type)) {
++            return false;
++        }
++        switch (type) {
++        case kSectionStart: {
++            std::string name;
++            if (!r.name(name)) {
++                return false;
++            }
++            Section sub;
++            if (!decodeElements(r, sub, true, depth + 1)) {
++                return false;
++            }
++            out.addSection(name, sub);
++            break;
++        }
++        case kSectionEnd:
++            return inSection;
++        case kKeyValue: {
++            std::string name, value;
++            if (!r.name(name) || !r.value(value)) {
++                return false;
++            }
++            out.add(name, value);
++            break;
++        }
++        case kListStart: {
++            std::string name;
++            if (!r.name(name)) {
++                return false;
++            }
++            std::vector<std::string> items;
++            for (;;) {
++                uint8_t t;
++                if (!r.byte(t)) {
++                    return false;
++                }
++                if (t == kListEnd) {
++                    break;
++                }
++                if (t != kListItem) {
++                    return false;
++                }
++                std::string item;
++                if (!r.value(item)) {
++                    return false;
++                }
++                items.push_back(std::move(item));
++            }
++            out.addList(name, items);
++            break;
++        }
++        default:
++            return false;
++        }
++    }
++    // Reaching the end of the data inside an open section is a truncation.
++    return !inSection;
++}
++
++} // namespace
++
++bool packetHasName(PacketType type)
++{
++    return type == PacketType::CmdRequest || type == PacketType::EventRegister ||
++           type == PacketType::EventUnregister || type == PacketType::Event;
++}
++
++bool packetHasMessage(PacketType type)
++{
++    return type == PacketType::CmdRequest || type == PacketType::CmdResponse || type == PacketType::Event;
++}
++
++bool encodeMessage(const Section &msg, std::string &out)
++{
++    return encodeElements(msg.elements(), out, 0);
++}
++
++bool encodePacket(PacketType type, const std::string &name, const Section *msg, std::string &out)
++{
++    out.clear();
++    out.push_back(static_cast<char>(type));
++    if (packetHasName(type) && !putName(out, name)) {
++        return false;
++    }
++    if (packetHasMessage(type) && msg != nullptr && !encodeMessage(*msg, out)) {
++        return false;
++    }
++    return out.size() <= kMaxFrameSize;
++}
++
++std::string frame(const std::string &packet)
++{
++    std::string out;
++    const uint32_t len = static_cast<uint32_t>(packet.size());
++    out.push_back(static_cast<char>((len >> 24) & 0xFF));
++    out.push_back(static_cast<char>((len >> 16) & 0xFF));
++    out.push_back(static_cast<char>((len >> 8) & 0xFF));
++    out.push_back(static_cast<char>(len & 0xFF));
++    out += packet;
++    return out;
++}
++
++bool decodeMessage(const std::string &data, std::size_t offset, Section &out)
++{
++    Reader r(data, offset);
++    return decodeElements(r, out, false, 0);
++}
++
++bool decodePacket(const std::string &packet, Packet &out)
++{
++    out = Packet();
++    if (packet.empty()) {
++        return false;
++    }
++    const uint8_t type = static_cast<uint8_t>(packet[0]);
++    if (type > static_cast<uint8_t>(PacketType::Event)) {
++        return false;
++    }
++    out.type = static_cast<PacketType>(type);
++    std::size_t offset = 1;
++    if (packetHasName(out.type)) {
++        if (packet.size() < 2) {
++            return false;
++        }
++        const std::size_t len = static_cast<uint8_t>(packet[1]);
++        if (2 + len > packet.size()) {
++            return false;
++        }
++        out.name.assign(packet, 2, len);
++        offset = 2 + len;
++    }
++    if (packetHasMessage(out.type)) {
++        return decodeMessage(packet, offset, out.message);
++    }
++    return offset == packet.size();
++}
++
++} // namespace vici
+diff --git a/src/helper/linux/ikev2/vici_message.h b/src/helper/linux/ikev2/vici_message.h
+new file mode 100644
+index 00000000..0ab499f3
+--- /dev/null
++++ b/src/helper/linux/ikev2/vici_message.h
+@@ -0,0 +1,103 @@
++#pragma once
++
++// Minimal encoder/decoder for strongSwan's VICI protocol (the versioned interface charon exposes on a
++// unix socket). Implemented here instead of linking libvici so the helper has no build-time
++// dependency on strongSwan development packages, and so the wire format is unit-testable offline.
++//
++// Wire format (see strongSwan src/libcharon/plugins/vici/README.md):
++//   transport frame : uint32 big-endian length, then the packet
++//   packet          : uint8 type, [uint8 name length + name] for named types, [message]
++//   message element : uint8 type, then
++//                       SECTION_START : uint8 name length + name
++//                       SECTION_END   : -
++//                       KEY_VALUE     : uint8 name length + name, uint16 BE value length + value
++//                       LIST_START    : uint8 name length + name
++//                       LIST_ITEM     : uint16 BE value length + value
++//                       LIST_END      : -
++
++#include <cstdint>
++#include <string>
++#include <utility>
++#include <vector>
++
++namespace vici {
++
++enum class PacketType : uint8_t {
++    CmdRequest = 0,
++    CmdResponse = 1,
++    CmdUnknown = 2,
++    EventRegister = 3,
++    EventUnregister = 4,
++    EventConfirm = 5,
++    EventUnknown = 6,
++    Event = 7,
++};
++
++enum ElementType : uint8_t {
++    kSectionStart = 1,
++    kSectionEnd = 2,
++    kKeyValue = 3,
++    kListStart = 4,
++    kListItem = 5,
++    kListEnd = 6,
++};
++
++// Largest frame we send or accept. charon's own limit is 512 KiB.
++constexpr std::size_t kMaxFrameSize = 512 * 1024;
++
++class Section;
++
++struct Element {
++    enum class Kind { KeyValue, List, Section };
++    Kind kind = Kind::KeyValue;
++    std::string name;
++    std::string value;               // KeyValue
++    std::vector<std::string> items;  // List
++    std::vector<Section> sub;        // Section: exactly one entry (vector allows the incomplete type)
++};
++
++// An ordered VICI section. Order is preserved on encode so the messages we send are deterministic.
++class Section {
++public:
++    Section &add(const std::string &key, const std::string &value);
++    Section &addList(const std::string &key, const std::vector<std::string> &items);
++    // Build the subsection completely first, then add it (a copy is stored).
++    Section &addSection(const std::string &name, const Section &section);
++
++    // Lookups return nullptr when absent (or of a different kind). First match wins.
++    const std::string *get(const std::string &key) const;
++    const std::vector<std::string> *list(const std::string &key) const;
++    const Section *section(const std::string &name) const;
++    // All direct subsections, in order (e.g. the IKE SAs of a list-sa event are keyed by name).
++    std::vector<std::pair<std::string, const Section *>> sections() const;
++
++    bool empty() const { return elements_.empty(); }
++    const std::vector<Element> &elements() const { return elements_; }
++    std::vector<Element> &elements() { return elements_; }
++
++private:
++    std::vector<Element> elements_;
++};
++
++// Encoding. Return false if a name exceeds 255 bytes or a value exceeds 65535 bytes.
++bool encodeMessage(const Section &msg, std::string &out);
++bool encodePacket(PacketType type, const std::string &name, const Section *msg, std::string &out);
++// Prepends the 4-byte length header.
++std::string frame(const std::string &packet);
++
++// Decoding. Strict: any truncation, unknown element type, unbalanced section/list, or trailing
++// garbage fails the decode.
++bool decodeMessage(const std::string &data, std::size_t offset, Section &out);
++
++struct Packet {
++    PacketType type = PacketType::CmdUnknown;
++    std::string name;  // for named packet types (Event, EventRegister, ...)
++    Section message;   // for CmdRequest / CmdResponse / Event
++};
++bool decodePacket(const std::string &packet, Packet &out);
++
++// True if the packet type carries a name / a message.
++bool packetHasName(PacketType type);
++bool packetHasMessage(PacketType type);
++
++} // namespace vici
+diff --git a/src/helper/linux/main.cpp b/src/helper/linux/main.cpp
+index 8873e7dc..ec0af64f 100644
+--- a/src/helper/linux/main.cpp
++++ b/src/helper/linux/main.cpp
+@@ -4,6 +4,7 @@
+ #include <spdlog/spdlog.h>
+ #include <spdlog/sinks/rotating_file_sink.h>
+ #include "server.h"
++#include "ikev2/ikev2_controller.h"
+ #include "utils.h"
+ #include "utils/log/spdlog_utils.h"
+ 
+@@ -65,6 +66,10 @@ int main(int argc, const char *argv[])
+         return EXIT_SUCCESS;
+     }
+ 
++    // A previous helper instance may have died with an IKEv2 tunnel up; its private charon and
++    // interface must not outlive it.
++    Ikev2Controller::instance().cleanupStale();
++
+     signal(SIGSEGV, handler_sigterm);
+     signal(SIGFPE, handler_sigterm);
+     signal(SIGABRT, handler_sigterm);
+diff --git a/src/helper/linux/process_command.cpp b/src/helper/linux/process_command.cpp
+index 0ef4b14d..6d80e428 100644
+--- a/src/helper/linux/process_command.cpp
++++ b/src/helper/linux/process_command.cpp
+@@ -1,5 +1,6 @@
+ #include "process_command.h"
+ 
++#include <algorithm>
+ #include <fcntl.h>
+ #include <fstream>
+ #include <sstream>
+@@ -12,6 +13,7 @@
+ #include "dnsleakprotect.h"
+ #include "firewallcontroller.h"
+ #include "firewallonboot.h"
++#include "ikev2/ikev2_controller.h"
+ #include "installer_verifier.h"
+ #include "network_marks.h"
+ #include "ovpn.h"
+@@ -697,3 +699,46 @@ std::string installerCleanupStaged(const std::string &pars)
+     InstallerVerifier::cleanupStaged();
+     return std::string();
+ }
++
++std::string startIkev2(const std::string &pars)
++{
++    std::string remoteId, serverIp, username, password;
++    deserializePars(pars, remoteId, serverIp, username, password);
++
++    Ikev2ErrorCode error = kIkev2ErrorNone;
++    const bool ok = Ikev2Controller::instance().start(remoteId, serverIp, username, password, error);
++    // The password only lives in the deserialized copy above; wipe it before returning.
++    std::fill(password.begin(), password.end(), '\0');
++    return serializeResult(ok, error);
++}
++
++std::string stopIkev2(const std::string &pars)
++{
++    UNUSED(pars);
++    return serializeResult(Ikev2Controller::instance().stop());
++}
++
++std::string getIkev2Status(const std::string &pars)
++{
++    UNUSED(pars);
++    Ikev2ServiceState state = kIkev2StateNone;
++    Ikev2ErrorCode error = kIkev2ErrorNone;
++    std::string virtualIp;
++    std::vector<std::string> dnsServers;
++    unsigned long long bytesIn = 0, bytesOut = 0;
++    Ikev2Controller::instance().status(state, error, virtualIp, dnsServers, bytesIn, bytesOut);
++    return serializeResult(state, error, virtualIp, dnsServers, bytesIn, bytesOut);
++}
++
++std::string configureIkev2Network(const std::string &pars)
++{
++    std::vector<std::string> dnsServers;
++    CmdDnsManager dnsManager;
++    deserializePars(pars, dnsServers, dnsManager);
++
++    const std::string script = Utils::getDnsScript(dnsManager);
++    if (script.empty()) {
++        spdlog::error("IKEv2: could not find an appropriate DNS manager script");
++    }
++    return serializeResult(Ikev2Controller::instance().configureNetwork(dnsServers, script));
++}
+diff --git a/src/helper/linux/process_command.h b/src/helper/linux/process_command.h
+index 4177174f..287e8505 100644
+--- a/src/helper/linux/process_command.h
++++ b/src/helper/linux/process_command.h
+@@ -31,6 +31,10 @@ std::string clearWifiHistoryData(const std::string &pars);
+ std::string setOpenVpnDcoMode(const std::string &pars);
+ std::string installerStageAndVerify(const std::string &pars);
+ std::string installerCleanupStaged(const std::string &pars);
++std::string startIkev2(const std::string &pars);
++std::string stopIkev2(const std::string &pars);
++std::string getIkev2Status(const std::string &pars);
++std::string configureIkev2Network(const std::string &pars);
+ 
+ static const std::map<const HelperCommand, std::function<std::string(const std::string &)>> kCommands = {
+     { HelperCommand::getHelperVersion, getHelperVersion },
+@@ -57,7 +61,11 @@ static const std::map<const HelperCommand, std::function<std::string(const std::
+     { HelperCommand::clearWifiHistoryData, clearWifiHistoryData },
+     { HelperCommand::setOpenVpnDcoMode, setOpenVpnDcoMode },
+     { HelperCommand::installerStageAndVerify, installerStageAndVerify },
+-    { HelperCommand::installerCleanupStaged, installerCleanupStaged }
++    { HelperCommand::installerCleanupStaged, installerCleanupStaged },
++    { HelperCommand::startIkev2, startIkev2 },
++    { HelperCommand::stopIkev2, stopIkev2 },
++    { HelperCommand::getIkev2Status, getIkev2Status },
++    { HelperCommand::configureIkev2Network, configureIkev2Network }
+ };
+ 
+ std::string processCommand(HelperCommand cmdId, const std::string &pars, uid_t clientUid);
+diff --git a/src/helper/linux/tests/CMakeLists.txt b/src/helper/linux/tests/CMakeLists.txt
+index 0ab78818..af4c9373 100644
+--- a/src/helper/linux/tests/CMakeLists.txt
++++ b/src/helper/linux/tests/CMakeLists.txt
+@@ -41,4 +41,13 @@ if(IS_BUILD_TESTS)
+     )
+     set_target_properties(mainroutetable.test PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
+     ws_add_test(mainroutetable)
++
++    # Linux IKEv2 (custom build): VICI codec, generated charon config and parsers. Pure code, offline.
++    add_executable(ikev2config.test
++        ikev2config.test.cpp
++        ../ikev2/ikev2_config.cpp
++        ../ikev2/vici_message.cpp
++    )
++    set_target_properties(ikev2config.test PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
++    ws_add_test(ikev2config)
+ endif(IS_BUILD_TESTS)
+diff --git a/src/helper/linux/tests/ikev2config.test.cpp b/src/helper/linux/tests/ikev2config.test.cpp
+new file mode 100644
+index 00000000..e6beb25e
+--- /dev/null
++++ b/src/helper/linux/tests/ikev2config.test.cpp
+@@ -0,0 +1,357 @@
++// Offline tests for the Linux IKEv2 helper code: the VICI wire codec, the generated strongswan.conf and
++// VICI messages, and the parsers for what charon / iproute2 / resolv.conf hand back. Nothing here
++// touches the network or the system configuration.
++
++#include <cstdio>
++#include <string>
++#include <vector>
++
++#include "../ikev2/ikev2_config.h"
++#include "../ikev2/vici_message.h"
++
++namespace
++{
++
++int g_failures = 0;
++
++void check(bool ok, const char *expr, int line)
++{
++    if (!ok) {
++        ++g_failures;
++        fprintf(stderr, "FAILED line %d: %s\n", line, expr);
++    }
++}
++
++#define VERIFY(expr) check(!!(expr), #expr, __LINE__)
++
++std::string bytes(std::initializer_list<int> b)
++{
++    std::string s;
++    for (int c : b) {
++        s.push_back(static_cast<char>(c));
++    }
++    return s;
++}
++
++// --- VICI codec -----------------------------------------------------------------------------------
++
++void testEncodeKeyValue()
++{
++    vici::Section s;
++    s.add("ab", "xyz");
++    std::string out;
++    VERIFY(vici::encodeMessage(s, out));
++    VERIFY(out == bytes({3, 2, 'a', 'b', 0, 3, 'x', 'y', 'z'}));
++}
++
++void testEncodeListAndSection()
++{
++    vici::Section inner;
++    inner.addList("l", {"1", "22"});
++    vici::Section s;
++    s.addSection("s", inner);
++    std::string out;
++    VERIFY(vici::encodeMessage(s, out));
++    VERIFY(out == bytes({1, 1, 's', 4, 1, 'l', 5, 0, 1, '1', 5, 0, 2, '2', '2', 6, 2}));
++}
++
++void testPacketAndFrame()
++{
++    vici::Section args;
++    args.add("k", "v");
++    std::string packet;
++    VERIFY(vici::encodePacket(vici::PacketType::CmdRequest, "version", &args, packet));
++    VERIFY(packet == bytes({0, 7, 'v', 'e', 'r', 's', 'i', 'o', 'n', 3, 1, 'k', 0, 1, 'v'}));
++    const std::string framed = vici::frame(packet);
++    VERIFY(framed.size() == packet.size() + 4);
++    VERIFY(framed.substr(0, 4) == bytes({0, 0, 0, static_cast<int>(packet.size())}));
++
++    std::string reg;
++    VERIFY(vici::encodePacket(vici::PacketType::EventRegister, "list-sa", nullptr, reg));
++    VERIFY(reg == bytes({3, 7, 'l', 'i', 's', 't', '-', 's', 'a'}));
++}
++
++void testRoundTrip()
++{
++    vici::Section child;
++    child.add("state", "INSTALLED").add("bytes-in", "123");
++    vici::Section children;
++    children.addSection("windscribe-1", child);
++    vici::Section ike;
++    ike.add("state", "ESTABLISHED").addList("local-vips", {"10.0.0.5"}).addSection("child-sas", children);
++    vici::Section msg;
++    msg.addSection("windscribe", ike);
++
++    std::string packet;
++    VERIFY(vici::encodePacket(vici::PacketType::Event, "list-sa", &msg, packet));
++    vici::Packet decoded;
++    VERIFY(vici::decodePacket(packet, decoded));
++    VERIFY(decoded.type == vici::PacketType::Event);
++    VERIFY(decoded.name == "list-sa");
++    const vici::Section *dIke = decoded.message.section("windscribe");
++    VERIFY(dIke != nullptr);
++    if (dIke) {
++        VERIFY(dIke->get("state") && *dIke->get("state") == "ESTABLISHED");
++        VERIFY(dIke->list("local-vips") && dIke->list("local-vips")->size() == 1);
++        const vici::Section *dChildren = dIke->section("child-sas");
++        VERIFY(dChildren && dChildren->sections().size() == 1);
++    }
++}
++
++void testDecodeRejectsMalformed()
++{
++    vici::Section out;
++    VERIFY(!vici::decodeMessage(bytes({3, 2, 'a'}), 0, out));               // truncated name
++    VERIFY(!vici::decodeMessage(bytes({3, 1, 'a', 0, 5, 'x'}), 0, out));     // truncated value
++    VERIFY(!vici::decodeMessage(bytes({1, 1, 's', 3, 1, 'a', 0, 0}), 0, out)); // unterminated section
++    VERIFY(!vici::decodeMessage(bytes({2}), 0, out));                         // stray section end
++    VERIFY(!vici::decodeMessage(bytes({4, 1, 'l', 5, 0, 1, 'x'}), 0, out));  // unterminated list
++    VERIFY(!vici::decodeMessage(bytes({4, 1, 'l', 3, 1, 'a', 0, 0, 6}), 0, out)); // kv inside list
++    VERIFY(!vici::decodeMessage(bytes({9}), 0, out));                         // unknown element
++    vici::Packet p;
++    VERIFY(!vici::decodePacket(std::string(), p));
++    VERIFY(!vici::decodePacket(bytes({8}), p));                               // unknown packet type
++    VERIFY(!vici::decodePacket(bytes({5, 0}), p));                            // EVENT_CONFIRM + garbage
++    VERIFY(vici::decodePacket(bytes({5}), p) && p.type == vici::PacketType::EventConfirm);
++    VERIFY(vici::decodePacket(bytes({1}), p) && p.type == vici::PacketType::CmdResponse && p.message.empty());
++}
++
++void testEncodeRejectsOversized()
++{
++    vici::Section s;
++    s.add(std::string(256, 'n'), "v");
++    std::string out;
++    VERIFY(!vici::encodeMessage(s, out));
++    vici::Section s2;
++    s2.add("k", std::string(70000, 'v'));
++    out.clear();
++    VERIFY(!vici::encodeMessage(s2, out));
++}
++
++// --- generated configuration --------------------------------------------------------------------
++
++bool contains(const std::string &hay, const std::string &needle)
++{
++    return hay.find(needle) != std::string::npos;
++}
++
++void testStrongswanConf()
++{
++    const auto paths = ikev2::makeDaemonPaths("/run/charon.test");
++    VERIFY(paths.viciSocket == "/run/charon.test.vici");
++    VERIFY(paths.confFile == "/run/charon.test.conf");
++    const std::string conf = ikev2::buildStrongswanConf(paths);
++    VERIFY(contains(conf, "socket = unix:///run/charon.test.vici"));
++    VERIFY(contains(conf, "file = /run/charon.test.dns"));
++    VERIFY(contains(conf, "path = /run/charon.test.log"));
++    VERIFY(contains(conf, "install_routes = no"));
++    VERIFY(contains(conf, "install_virtual_ip_on = wsikev2"));
++    VERIFY(contains(conf, "port = 0"));
++    VERIFY(contains(conf, "eap-mschapv2"));
++    VERIFY(contains(conf, "vici"));
++    // The system resolv.conf must never be the target of the resolve plugin.
++    VERIFY(!contains(conf, "/etc/resolv.conf"));
++    // Balanced braces.
++    int depth = 0;
++    bool negative = false;
++    for (char c : conf) {
++        depth += (c == '{') - (c == '}');
++        negative = negative || depth < 0;
++    }
++    VERIFY(depth == 0 && !negative);
++    // AppArmor: every file charon touches must match /run/charon.*
++    const auto def = ikev2::makeDaemonPaths();
++    for (const auto *p : {&def.confFile, &def.viciSocket, &def.resolvFile, &def.logFile}) {
++        VERIFY(p->rfind("/run/charon.", 0) == 0 && p->find('/', 5) == std::string::npos);
++    }
++}
++
++void testLoadConn()
++{
++    ikev2::ConnParams params;
++    params.remoteId = "us-east-001.example.com";
++    params.serverIp = "192.0.2.10";
++    params.username = "user123";
++    const vici::Section msg = ikev2::buildLoadConnMessage(params);
++    const vici::Section *conn = msg.section("windscribe");
++    VERIFY(conn != nullptr);
++    if (!conn) {
++        return;
++    }
++    VERIFY(*conn->get("version") == "2");
++    VERIFY(conn->list("remote_addrs") && conn->list("remote_addrs")->front() == "192.0.2.10");
++    VERIFY(conn->list("vips") && conn->list("vips")->front() == "0.0.0.0");
++    const vici::Section *local = conn->section("local");
++    const vici::Section *remote = conn->section("remote");
++    VERIFY(local && *local->get("auth") == "eap-mschapv2" && *local->get("eap_id") == "user123");
++    VERIFY(remote && *remote->get("auth") == "pubkey" && *remote->get("id") == "us-east-001.example.com");
++    const vici::Section *children = conn->section("children");
++    const vici::Section *child = children ? children->section("windscribe") : nullptr;
++    VERIFY(child != nullptr);
++    if (child) {
++        VERIFY(child->list("remote_ts") && child->list("remote_ts")->front() == "0.0.0.0/0");
++        VERIFY(*child->get("if_id_in") == std::to_string(ikev2::kIfId));
++        VERIFY(*child->get("if_id_out") == std::to_string(ikev2::kIfId));
++    }
++    std::string encoded;
++    VERIFY(vici::encodeMessage(msg, encoded));
++}
++
++void testSmallMessages()
++{
++    const vici::Section shared = ikev2::buildLoadSharedMessage("u", "p");
++    VERIFY(*shared.get("type") == "EAP" && *shared.get("data") == "p" && shared.list("owners")->front() == "u");
++    const vici::Section init = ikev2::buildInitiateMessage();
++    VERIFY(*init.get("child") == "windscribe" && *init.get("timeout") == "-1");
++    const vici::Section cert = ikev2::buildLoadCaCertMessage("PEM");
++    VERIFY(*cert.get("type") == "X509" && *cert.get("flag") == "CA");
++}
++
++// --- validation ---------------------------------------------------------------------------------
++
++void testValidation()
++{
++    VERIFY(ikev2::isValidRemoteId("us-central-096.whiskergalaxy.com"));
++    VERIFY(ikev2::isValidRemoteId("a.b"));
++    VERIFY(!ikev2::isValidRemoteId(""));
++    VERIFY(!ikev2::isValidRemoteId("localhost"));
++    VERIFY(!ikev2::isValidRemoteId("-bad.com"));
++    VERIFY(!ikev2::isValidRemoteId("bad-.com"));
++    VERIFY(!ikev2::isValidRemoteId("a..b"));
++    VERIFY(!ikev2::isValidRemoteId("a.b."));
++    VERIFY(!ikev2::isValidRemoteId("evil.com\nx"));
++    VERIFY(!ikev2::isValidRemoteId("a b.com"));
++    VERIFY(!ikev2::isValidRemoteId(std::string(64, 'a') + ".com"));
++
++    VERIFY(ikev2::isValidCredential("abcDEF123_-+/="));
++    VERIFY(!ikev2::isValidCredential(""));
++    VERIFY(!ikev2::isValidCredential(std::string("a\0b", 3)));
++    VERIFY(!ikev2::isValidCredential("line\nbreak"));
++    VERIFY(!ikev2::isValidCredential(std::string(256, 'a')));
++}
++
++// --- parsers ------------------------------------------------------------------------------------
++
++void testSplitPem()
++{
++    const std::string bundle =
++        "# comment\n-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n"
++        "junk\n-----BEGIN CERTIFICATE-----\nBBBB\n-----END CERTIFICATE-----\n"
++        "-----BEGIN CERTIFICATE-----\nunterminated\n";
++    const auto certs = ikev2::splitPemCertificates(bundle);
++    VERIFY(certs.size() == 2);
++    if (certs.size() == 2) {
++        VERIFY(certs[0] == "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n");
++        VERIFY(contains(certs[1], "BBBB"));
++    }
++    VERIFY(ikev2::splitPemCertificates("").empty());
++}
++
++void testNameservers()
++{
++    const std::string resolv =
++        "nameserver 10.255.255.1   # by strongSwan\n"
++        "nameserver 10.255.255.2\n"
++        "nameserver 10.255.255.1\n"
++        "nameserver fe80::1\n"
++        "# nameserver 1.2.3.4\n"
++        "search example\n"
++        "nameserver 999.1.1.1\n";
++    const auto ns = ikev2::parseNameservers(resolv);
++    VERIFY(ns.size() == 2);
++    if (ns.size() == 2) {
++        VERIFY(ns[0] == "10.255.255.1" && ns[1] == "10.255.255.2");
++    }
++}
++
++void testRouteGet()
++{
++    std::string gw, dev;
++    VERIFY(ikev2::parseRouteGet("192.0.2.10 via 192.168.1.1 dev wlp2s0 src 192.168.1.50 uid 0 \n    cache \n", gw, dev));
++    VERIFY(gw == "192.168.1.1" && dev == "wlp2s0");
++    VERIFY(ikev2::parseRouteGet("10.0.0.7 dev eth0 src 10.0.0.2 uid 0 \n    cache \n", gw, dev));
++    VERIFY(gw.empty() && dev == "eth0");
++    VERIFY(!ikev2::parseRouteGet("RTNETLINK answers: Network is unreachable\n", gw, dev));
++}
++
++vici::Section listSaEvent(const std::string &ikeState, const std::string &childState, const std::string &vip,
++                          const std::string &in, const std::string &out)
++{
++    vici::Section child;
++    child.add("name", "windscribe").add("state", childState).add("bytes-in", in).add("bytes-out", out);
++    vici::Section children;
++    children.addSection("windscribe-3", child);
++    vici::Section ike;
++    ike.add("state", ikeState);
++    if (!vip.empty()) {
++        ike.addList("local-vips", {vip});
++    }
++    ike.addSection("child-sas", children);
++    vici::Section event;
++    event.addSection("windscribe", ike);
++    return event;
++}
++
++void testListSa()
++{
++    auto info = ikev2::parseListSaEvents({});
++    VERIFY(info.state == ikev2::SaState::None);
++
++    info = ikev2::parseListSaEvents({listSaEvent("CONNECTING", "CREATED", "", "0", "0")});
++    VERIFY(info.state == ikev2::SaState::Connecting && !info.childInstalled);
++
++    info = ikev2::parseListSaEvents({listSaEvent("ESTABLISHED", "INSTALLED", "10.113.0.9", "1000", "2000")});
++    VERIFY(info.state == ikev2::SaState::Established && info.childInstalled);
++    VERIFY(info.virtualIp == "10.113.0.9" && info.bytesIn == 1000 && info.bytesOut == 2000);
++
++    info = ikev2::parseListSaEvents({listSaEvent("DELETING", "INSTALLED", "10.113.0.9", "1", "1")});
++    VERIFY(info.state == ikev2::SaState::None);
++
++    // An established SA wins over a half-open one listed after it (unique=replace window).
++    info = ikev2::parseListSaEvents({listSaEvent("ESTABLISHED", "INSTALLED", "10.0.0.1", "5", "6"),
++                                     listSaEvent("CONNECTING", "CREATED", "", "0", "0")});
++    VERIFY(info.state == ikev2::SaState::Established && info.virtualIp == "10.0.0.1");
++
++    // Garbage counters never throw or overflow.
++    info = ikev2::parseListSaEvents({listSaEvent("ESTABLISHED", "INSTALLED", "10.0.0.1", "abc", "99999999999999999999999")});
++    VERIFY(info.bytesIn == 0 && info.bytesOut == 0);
++}
++
++void testClassifyFailure()
++{
++    using ikev2::FailureKind;
++    VERIFY(ikev2::classifyFailure("received AUTHENTICATION_FAILED notify error") == FailureKind::Authentication);
++    VERIFY(ikev2::classifyFailure("EAP method EAP_MSCHAPV2 failed for peer 1.2.3.4") == FailureKind::Authentication);
++    VERIFY(ikev2::classifyFailure("no trusted RSA public key found for 'x.example.com'\nreceived AUTHENTICATION_FAILED notify error") ==
++           FailureKind::ServerCertificate);
++    VERIFY(ikev2::classifyFailure("giving up after 3 retransmits") == FailureKind::Unreachable);
++    VERIFY(ikev2::classifyFailure("") == FailureKind::Unknown);
++}
++
++} // namespace
++
++int main()
++{
++    testEncodeKeyValue();
++    testEncodeListAndSection();
++    testPacketAndFrame();
++    testRoundTrip();
++    testDecodeRejectsMalformed();
++    testEncodeRejectsOversized();
++    testStrongswanConf();
++    testLoadConn();
++    testSmallMessages();
++    testValidation();
++    testSplitPem();
++    testNameservers();
++    testRouteGet();
++    testListSa();
++    testClassifyFailure();
++
++    if (g_failures == 0) {
++        printf("ikev2config.test: all tests passed\n");
++        return 0;
++    }
++    fprintf(stderr, "ikev2config.test: %d failure(s)\n", g_failures);
++    return 1;
++}
+diff --git a/src/installer/gui/linux/debian_package/DEBIAN/control b/src/installer/gui/linux/debian_package/DEBIAN/control
+index 592e9e29..84df0e5b 100644
+--- a/src/installer/gui/linux/debian_package/DEBIAN/control
++++ b/src/installer/gui/linux/debian_package/DEBIAN/control
+@@ -2,7 +2,8 @@ Package: windscribe
+ Version: 2.8-0
+ Section: misc
+ Architecture: amd64
+-Depends: bash, nftables, libc6 (>= 2.35), libstdc++6, libglib2.0-0, libdbus-1-3, libsystemd0, zlib1g, libx11-6, libegl1, libgl1, libfreetype6, libglvnd0, libxkbcommon0, libfontconfig1, libxcb1, libx11-xcb1, libx11-6, libxkbcommon-x11-0, libxcb-icccm4, libxcb-image0, libxcb-keysyms1, libxcb-render-util0, sudo, passwd, net-tools, libopengl0, libxcb-cursor0, procps, polkitd | policykit-1 (<< 0.105-33), pkexec | policykit-1 (<< 0.105-33), iproute2, iputils-ping, iw, psmisc, coreutils, desktop-file-utils, gpgv, libacl1
++Depends: bash, nftables, libc6 (>= 2.35), libstdc++6, libglib2.0-0, libdbus-1-3, libsystemd0, zlib1g, libx11-6, libegl1, libgl1, libfreetype6, libglvnd0, libxkbcommon0, libfontconfig1, libxcb1, libx11-xcb1, libx11-6, libxkbcommon-x11-0, libxcb-icccm4, libxcb-image0, libxcb-keysyms1, libxcb-render-util0, sudo, passwd, net-tools, libopengl0, libxcb-cursor0, procps, polkitd | policykit-1 (<< 0.105-33), pkexec | policykit-1 (<< 0.105-33), iproute2, iputils-ping, iw, psmisc, coreutils, desktop-file-utils, gpgv, libacl1, strongswan-charon | charon-systemd, strongswan-swanctl, libstrongswan-standard-plugins, libcharon-extauth-plugins, ca-certificates
++Recommends: libstrongswan-extra-plugins
+ Conflicts: windscribe-cli
+ Maintainer: Windscribe Limited <hello@windscribe.com>
+ Description: Windscribe

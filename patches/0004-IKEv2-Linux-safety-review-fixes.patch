@@ -1,0 +1,779 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "Windscribe Fork (local)" <fork@localhost>
+Date: Fri, 27 Nov 2026 17:16:05 -0500
+Subject: [PATCH 4/7] IKEv2 (Linux): safety review fixes
+
+- Crash/uninstall cleanup: persist what configureNetwork changed (routes,
+  DNS) in a root-only state file and undo it in cleanupStale(); new
+  "helper --cleanup-ikev2" run from prerm; helper unit deletes the
+  wsikev2 interface on stop (ExecStopPost) so a stopped or crashed
+  helper never leaves traffic routed into a dead tunnel.
+- Stale tunnel vs other protocols: the helper stops any IKEv2 leftovers
+  before starting WireGuard/OpenVPN; the engine stops IKEv2 at startup
+  (previous instance crashed) and on exit/logout.
+- IPv6: unreachable ::/1 and 8000::/1 while the IPv4-only tunnel is up,
+  so IPv6 cannot bypass it even with the firewall off.
+- Privacy: charon log (contains the EAP identity) is created 0600; VICI
+  control socket restricted to root (0600).
+- Crypto: ESP proposals require PFS (aes256gcm16-ecp384), matching the
+  Windows client; no proposal without key exchange.
+- Package version 2.25.8-ikev2.3.
+- Tests: undo-state parser (rejects anything but route deletions / app
+  DNS scripts), PFS; sealed e2e adds kill-switch, IPv6, file/socket
+  permission, password exposure and crash-recovery checks.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ cmake/packaging_linux.cmake                   |   2 +-
+ .../connectors/connectionfactory.cpp          |   6 +
+ src/helper/linux/ikev2/ikev2_config.cpp       |  93 +++++++++++++-
+ src/helper/linux/ikev2/ikev2_config.h         |  13 ++
+ src/helper/linux/ikev2/ikev2_controller.cpp   |  77 +++++++++++-
+ src/helper/linux/ikev2/ikev2_controller.h     |   8 +-
+ src/helper/linux/main.cpp                     |   7 ++
+ src/helper/linux/process_command.cpp          |   6 +
+ src/helper/linux/tests/ikev2config.test.cpp   |  36 ++++++
+ .../gui/linux/debian_package/DEBIAN/prerm     |   3 +
+ .../systemd/system/windscribe-helper.service  |   4 +
+ tools/linux-ikev2-tests/Dockerfile.host-like  |   2 +-
+ tools/linux-ikev2-tests/Dockerfile.jammy      |   2 +-
+ tools/linux-ikev2-tests/controller_itest.cpp  | 119 +++++++++++++++++-
+ tools/linux-ikev2-tests/killswitch_check.sh   |  30 +++++
+ .../linux-ikev2-tests/run_controller_itest.sh |  11 +-
+ 16 files changed, 410 insertions(+), 9 deletions(-)
+ create mode 100755 tools/linux-ikev2-tests/killswitch_check.sh
+
+diff --git a/cmake/packaging_linux.cmake b/cmake/packaging_linux.cmake
+index 8b11d5b0..f9c2429a 100644
+--- a/cmake/packaging_linux.cmake
++++ b/cmake/packaging_linux.cmake
+@@ -87,7 +87,7 @@ endif()
+ # DEB Packaging
+ # Custom IKEv2 build: Debian revision appended to the package version so it is distinguishable from
+ # (and sorts above) the official package of the same app version. Bump on every custom release.
+-set(WS_DEB_VERSION_SUFFIX "-ikev2.2" CACHE STRING "Suffix appended to the .deb package version")
++set(WS_DEB_VERSION_SUFFIX "-ikev2.3" CACHE STRING "Suffix appended to the .deb package version")
+ if(BUILD_DEB)
+     set(DEB_PACKAGE_DIR "${CMAKE_BINARY_DIR}/debian_package")
+     ws_resolve_output_name("${WS_LINUX_OUTPUT_NAME}" DEB_PACKAGE_NAME)
+diff --git a/src/client/engine/engine/connectionmanager/connectors/connectionfactory.cpp b/src/client/engine/engine/connectionmanager/connectors/connectionfactory.cpp
+index b2e3efe5..eb10f976 100644
+--- a/src/client/engine/engine/connectionmanager/connectors/connectionfactory.cpp
++++ b/src/client/engine/engine/connectionmanager/connectors/connectionfactory.cpp
+@@ -43,6 +43,9 @@ void ConnectionFactory::removeIkev2ConnectionFromOS()
+     IKEv2Connection_win::removeIkev2ConnectionFromOS(helper_);
+ #elif defined Q_OS_MACOS
+     IKEv2Connection_mac::removeIkev2ConnectionFromOS();
++#elif defined Q_OS_LINUX
++    // App exit / logout: make sure the helper's IKEv2 tunnel (charon, interface, routes) is gone.
++    helper_->stopIkev2();
+ #endif
+ }
+ 
+@@ -79,6 +82,9 @@ void ConnectionFactory::finishActiveConnections(Helper *helper)
+     helper->stopWireGuard();
+ #ifdef Q_OS_MACOS
+     IKEv2Connection_mac::closeAppActiveConnection();
++#elif defined Q_OS_LINUX
++    // A tunnel left running by a previous app instance that crashed.
++    helper->stopIkev2();
+ #endif
+ #endif
+ }
+diff --git a/src/helper/linux/ikev2/ikev2_config.cpp b/src/helper/linux/ikev2/ikev2_config.cpp
+index ee9b14c5..c2faeb52 100644
+--- a/src/helper/linux/ikev2/ikev2_config.cpp
++++ b/src/helper/linux/ikev2/ikev2_config.cpp
+@@ -53,6 +53,7 @@ DaemonPaths makeDaemonPaths(const std::string &prefix)
+     p.resolvconfScript = prefix + ".resolvconf";
+     p.logFile = prefix + ".log";
+     p.pidFile = prefix + ".pid";
++    p.stateFile = prefix + ".state";
+     return p;
+ }
+ 
+@@ -168,7 +169,9 @@ vici::Section buildLoadConnMessage(const ConnParams &params)
+ 
+     vici::Section child;
+     child.addList("remote_ts", {"0.0.0.0/0"});
+-    child.addList("esp_proposals", {"aes256gcm16-ecp384", "aes256gcm16"});
++    // PFS on every CHILD_SA rekey, as the Windows client enforces (PfsGroup ECP384); no proposal
++    // without a key exchange is offered, so a rekey can never silently drop forward secrecy.
++    child.addList("esp_proposals", {"aes256gcm16-ecp384"});
+     child.add("mode", "tunnel");
+     child.add("if_id_in", ifId.str());
+     child.add("if_id_out", ifId.str());
+@@ -433,6 +436,94 @@ SaInfo parseListSaEvents(const std::vector<vici::Section> &events)
+     return info;
+ }
+ 
++std::string serializeUndoState(const NetworkUndoState &state)
++{
++    // One record per line, fields separated by TAB (never present in any value we store).
++    std::ostringstream out;
++    for (const auto &argv : state.routeDeletes) {
++        out << "route";
++        for (const auto &a : argv) {
++            out << '\t' << a;
++        }
++        out << '\n';
++    }
++    if (!state.dnsScript.empty()) {
++        out << "dns\t" << state.dnsScript << '\n';
++        for (const auto &e : state.dnsScriptEnv) {
++            out << "env\t" << e << '\n';
++        }
++    }
++    return out.str();
++}
++
++bool parseUndoState(const std::string &text, const std::string &scriptDir, NetworkUndoState &state)
++{
++    state = NetworkUndoState();
++    std::istringstream in(text);
++    std::string line;
++    while (std::getline(in, line)) {
++        if (line.empty()) {
++            continue;
++        }
++        std::vector<std::string> fields;
++        std::size_t start = 0;
++        for (;;) {
++            const std::size_t tab = line.find('\t', start);
++            fields.push_back(line.substr(start, tab == std::string::npos ? std::string::npos : tab - start));
++            if (tab == std::string::npos) {
++                break;
++            }
++            start = tab + 1;
++        }
++        const std::string &kind = fields.front();
++        if (kind == "route") {
++            const std::vector<std::string> argv(fields.begin() + 1, fields.end());
++            // Or exactly: ip -6 route delete unreachable ::/1|8000::/1
++            if (argv.size() == 6 && argv[0] == "ip" && argv[1] == "-6" && argv[2] == "route" && argv[3] == "delete" &&
++                argv[4] == "unreachable" && (argv[5] == "::/1" || argv[5] == "8000::/1")) {
++                state.routeDeletes.push_back(argv);
++                continue;
++            }
++            // Exactly: ip -4 route delete <ipv4/prefix> dev <iface>
++            if (argv.size() != 7 || argv[0] != "ip" || argv[1] != "-4" || argv[2] != "route" ||
++                argv[3] != "delete" || argv[5] != "dev") {
++                return false;
++            }
++            const std::string &net = argv[4];
++            const std::size_t slash = net.find('/');
++            if (slash == std::string::npos || !isIpv4(net.substr(0, slash))) {
++                return false;
++            }
++            for (char c : argv[6]) {
++                if (!std::isalnum(static_cast<unsigned char>(c)) && c != '.' && c != '_' && c != '-') {
++                    return false;
++                }
++            }
++            state.routeDeletes.push_back(argv);
++        } else if (kind == "dns" && fields.size() == 2) {
++            const std::string &script = fields[1];
++            if (script.rfind(scriptDir + "/", 0) != 0 || script.find("..") != std::string::npos) {
++                return false;
++            }
++            state.dnsScript = script;
++        } else if (kind == "env" && fields.size() == 2) {
++            const std::string &e = fields[1];
++            static const char *kAllowed[] = {"is_wireguard=", "dev=", "foreign_option_"};
++            bool ok = false;
++            for (const char *prefix : kAllowed) {
++                ok = ok || e.rfind(prefix, 0) == 0;
++            }
++            if (!ok) {
++                return false;
++            }
++            state.dnsScriptEnv.push_back(e);
++        } else {
++            return false;
++        }
++    }
++    return state.dnsScriptEnv.empty() || !state.dnsScript.empty();
++}
++
+ FailureKind classifyFailure(const std::string &charonLog)
+ {
+     auto has = [&charonLog](const char *s) { return charonLog.find(s) != std::string::npos; };
+diff --git a/src/helper/linux/ikev2/ikev2_config.h b/src/helper/linux/ikev2/ikev2_config.h
+index 38acadbf..8fad7d60 100644
+--- a/src/helper/linux/ikev2/ikev2_config.h
++++ b/src/helper/linux/ikev2/ikev2_config.h
+@@ -31,6 +31,7 @@ struct DaemonPaths {
+     std::string resolvconfScript;  // stand-in "resolvconf" the resolve plugin calls (see .cpp)
+     std::string logFile;      // charon log
+     std::string pidFile;      // pid of the charon we spawned
++    std::string stateFile;    // what configureNetwork changed, so a later helper can undo it
+ };
+ DaemonPaths makeDaemonPaths(const std::string &prefix = kDefaultPathPrefix);
+ 
+@@ -79,6 +80,18 @@ struct SaInfo {
+ // Interprets the list-sa events returned for our connection.
+ SaInfo parseListSaEvents(const std::vector<vici::Section> &events);
+ 
++// What configureNetwork() changed on the system, persisted so that a helper which restarts after a
++// crash can undo it (the in-memory undo lists die with the process). Root-only file in /run.
++struct NetworkUndoState {
++    std::vector<std::vector<std::string>> routeDeletes;  // each: argv of an "ip -4 route delete ..."
++    std::string dnsScript;                               // empty if DNS was not applied
++    std::vector<std::string> dnsScriptEnv;
++};
++std::string serializeUndoState(const NetworkUndoState &state);
++// Strict: anything that is not a route deletion via ip, a DNS script inside scriptDir, or a known
++// DNS-script variable is rejected, so the file can never be used to run arbitrary commands as root.
++bool parseUndoState(const std::string &text, const std::string &scriptDir, NetworkUndoState &state);
++
+ enum class FailureKind { Unknown, Authentication, ServerCertificate, Unreachable };
+ // Classifies a failed attempt from charon's log text.
+ FailureKind classifyFailure(const std::string &charonLog);
+diff --git a/src/helper/linux/ikev2/ikev2_controller.cpp b/src/helper/linux/ikev2/ikev2_controller.cpp
+index 727add32..8e536e8f 100644
+--- a/src/helper/linux/ikev2/ikev2_controller.cpp
++++ b/src/helper/linux/ikev2/ikev2_controller.cpp
+@@ -154,7 +154,12 @@ bool Ikev2Controller::start(const std::string &remoteId, const std::string &serv
+     }
+ 
+     IO::removeFile(paths_.viciSocket);
+-    IO::removeFile(paths_.logFile);
++    // The charon log names the EAP identity (username). Create it root-only up front: charon keeps the
++    // mode of an existing file and only truncates it.
++    if (!IO::writeFile(paths_.logFile, std::string(), 0600)) {
++        spdlog::error("IKEv2: cannot create {}", paths_.logFile);
++        return false;
++    }
+     if (!IO::writeFile(paths_.confFile, ikev2::buildStrongswanConf(paths_), 0600) ||
+         !IO::writeFile(paths_.resolvFile, std::string(), 0600) ||
+         !IO::writeFile(paths_.resolvconfScript, ikev2::buildResolvconfScript(paths_), 0700)) {
+@@ -266,6 +271,11 @@ bool Ikev2Controller::startCharon(const std::string &charonPath)
+             return false;
+         }
+         if (vici_.connect(paths_.viciSocket, 500)) {
++            // charon creates its control socket group-accessible; only root may drive our instance.
++            if (chmod(paths_.viciSocket.c_str(), 0600) != 0) {
++                spdlog::error("IKEv2: cannot restrict {}: {}", paths_.viciSocket, IO::strerror(errno));
++                return false;
++            }
+             return true;
+         }
+         std::this_thread::sleep_for(std::chrono::milliseconds(100));
+@@ -461,6 +471,18 @@ bool Ikev2Controller::configureNetwork(const std::vector<std::string> &dnsServer
+             }
+             routeUndo_.push_back({"ip", "-4", "route", "delete", net, "dev", ikev2::kInterfaceName});
+         }
++
++        // The tunnel is IPv4-only. Make IPv6 to the internet fail fast instead of leaving the tunnel
++        // through the physical interface (with the firewall on it is dropped anyway; this also covers
++        // the firewall-off case). ::/1 + 8000::/1 override only the default route: link-local and
++        // on-link LAN IPv6 keep working, and apps fall back to IPv4 immediately.
++        for (const char *net : {"::/1", "8000::/1"}) {
++            std::string ignored;
++            if (Utils::executeCommand("ip", {"-6", "route", "replace", "unreachable", net}, &ignored) == 0) {
++                routeUndo_.push_back({"ip", "-6", "route", "delete", "unreachable", net});
++            }
++            // Fails harmlessly when IPv6 is disabled on this host.
++        }
+     }
+ 
+     if (!dnsServers.empty() && !dnsScript.empty()) {
+@@ -479,9 +501,23 @@ bool Ikev2Controller::configureNetwork(const std::vector<std::string> &dnsServer
+         }
+         applyDnsScript(true);
+     }
++    saveUndoState();
+     return true;
+ }
+ 
++void Ikev2Controller::saveUndoState()
++{
++    ikev2::NetworkUndoState state;
++    state.routeDeletes = routeUndo_;
++    if (dnsApplied_) {
++        state.dnsScript = dnsScript_;
++        state.dnsScriptEnv = dnsScriptEnv_;
++    }
++    if (!IO::writeFile(paths_.stateFile, ikev2::serializeUndoState(state), 0600)) {
++        spdlog::warn("IKEv2: cannot write {}", paths_.stateFile);
++    }
++}
++
+ void Ikev2Controller::applyDnsScript(bool up)
+ {
+     if (dnsScript_.empty()) {
+@@ -540,6 +576,7 @@ bool Ikev2Controller::stopLocked()
+     IO::removeFile(paths_.pidFile);
+     IO::removeFile(paths_.resolvFile);
+     IO::removeFile(paths_.resolvconfScript);
++    IO::removeFile(paths_.stateFile);
+ 
+     started_ = false;
+     everEstablished_ = false;
+@@ -587,6 +624,42 @@ void Ikev2Controller::cleanupStale()
+         killCharon();
+         IO::removeFile(paths_.pidFile);
+     }
+-    // Routes pointing into the interface disappear together with it.
++
++    // Undo DNS and the routes outside the interface (the server host route) that a previous helper
++    // applied; routes into the interface disappear together with it.
++    std::string text;
++    if (IO::readFile(paths_.stateFile, text)) {
++        ikev2::NetworkUndoState state;
++        if (ikev2::parseUndoState(text, WS_LINUX_INSTALL_DIR "/scripts", state)) {
++            if (!state.dnsScript.empty()) {
++                dnsScript_ = state.dnsScript;
++                dnsScriptEnv_ = state.dnsScriptEnv;
++                applyDnsScript(false);
++                dnsScript_.clear();
++                dnsScriptEnv_.clear();
++            }
++            for (auto it = state.routeDeletes.rbegin(); it != state.routeDeletes.rend(); ++it) {
++                runCommand(*it);
++            }
++        } else {
++            spdlog::warn("IKEv2: ignoring malformed {}", paths_.stateFile);
++        }
++        IO::removeFile(paths_.stateFile);
++    }
++
+     deleteInterface();
++    IO::removeFile(paths_.viciSocket);
++    IO::removeFile(paths_.resolvFile);
++    IO::removeFile(paths_.resolvconfScript);
++}
++
++void Ikev2Controller::stopIfActive()
++{
++    std::lock_guard<std::mutex> lock(mutex_);
++    struct stat st;
++    if (started_ || charonPid_ > 0 || lstat(paths_.pidFile.c_str(), &st) == 0 || interfaceExists()) {
++        spdlog::info("IKEv2: stopping the IKEv2 tunnel before another protocol starts");
++        stopLocked();
++        lastError_ = kIkev2ErrorNone;
++    }
+ }
+diff --git a/src/helper/linux/ikev2/ikev2_controller.h b/src/helper/linux/ikev2/ikev2_controller.h
+index d84adf9a..24d83c69 100644
+--- a/src/helper/linux/ikev2/ikev2_controller.h
++++ b/src/helper/linux/ikev2/ikev2_controller.h
+@@ -39,9 +39,14 @@ public:
+     bool configureNetwork(const std::vector<std::string> &dnsServers, const std::string &dnsScript);
+     bool stop();
+ 
+-    // Called once at helper start: removes a charon / interface left behind by a helper crash.
++    // Called once at helper start: removes a charon / interface / routes / DNS left behind by a helper
++    // that died with a tunnel up.
+     void cleanupStale();
+ 
++    // Stops IKEv2 if anything of it exists (running charon, interface). Cheap no-op otherwise. Called
++    // before another VPN protocol starts so a stale IKEv2 tunnel can never capture its traffic.
++    void stopIfActive();
++
+ private:
+     Ikev2Controller();
+     ~Ikev2Controller();
+@@ -58,6 +63,7 @@ private:
+     void setError(Ikev2ErrorCode error);
+     Ikev2ErrorCode classifyFromLog() const;
+     void applyDnsScript(bool up);
++    void saveUndoState();
+ 
+     std::mutex mutex_;
+     ikev2::DaemonPaths paths_;
+diff --git a/src/helper/linux/main.cpp b/src/helper/linux/main.cpp
+index ec0af64f..68bfb327 100644
+--- a/src/helper/linux/main.cpp
++++ b/src/helper/linux/main.cpp
+@@ -66,6 +66,13 @@ int main(int argc, const char *argv[])
+         return EXIT_SUCCESS;
+     }
+ 
++    // Package removal (prerm): undo whatever an IKEv2 tunnel left behind (DNS, routes, interface,
++    // charon), since no helper will start again to do it.
++    if (argc > 1 && strcmp(argv[1], "--cleanup-ikev2") == 0) {
++        Ikev2Controller::instance().cleanupStale();
++        return EXIT_SUCCESS;
++    }
++
+     // A previous helper instance may have died with an IKEv2 tunnel up; its private charon and
+     // interface must not outlive it.
+     Ikev2Controller::instance().cleanupStale();
+diff --git a/src/helper/linux/process_command.cpp b/src/helper/linux/process_command.cpp
+index 6d80e428..14115186 100644
+--- a/src/helper/linux/process_command.cpp
++++ b/src/helper/linux/process_command.cpp
+@@ -158,6 +158,9 @@ std::string changeMtu(const std::string &pars)
+ 
+ std::string executeOpenVPN(const std::string &pars, uid_t clientUid)
+ {
++    // A leftover IKEv2 tunnel (0/1 + 128/1 into its interface) would capture OpenVPN's traffic.
++    Ikev2Controller::instance().stopIfActive();
++
+     std::string config, httpProxy, socksProxy;
+     unsigned int httpPort, socksPort;
+     CmdDnsManager dnsManager;
+@@ -292,6 +295,9 @@ std::string startWireGuard(const std::string &pars)
+     bool isAmneziaWG = false;
+     bool verboseLogging = false;
+     deserializePars(pars, isAmneziaWG, verboseLogging);
++
++    // A leftover IKEv2 tunnel (0/1 + 128/1 into its interface) would capture WireGuard's traffic.
++    Ikev2Controller::instance().stopIfActive();
+     bool success = WireGuardController::instance().start(isAmneziaWG, verboseLogging);
+     return serializeResult(success);
+ }
+diff --git a/src/helper/linux/tests/ikev2config.test.cpp b/src/helper/linux/tests/ikev2config.test.cpp
+index 0f56c442..2873c81a 100644
+--- a/src/helper/linux/tests/ikev2config.test.cpp
++++ b/src/helper/linux/tests/ikev2config.test.cpp
+@@ -197,6 +197,9 @@ void testLoadConn()
+         VERIFY(*child->get("if_id_in") == std::to_string(ikev2::kIfId));
+         VERIFY(*child->get("if_id_out") == std::to_string(ikev2::kIfId));
+         VERIFY(child->get("set_mark_out") && *child->get("set_mark_out") == "45000");
++        // PFS is mandatory: only a proposal with a key exchange is offered.
++        VERIFY(child->list("esp_proposals") && child->list("esp_proposals")->size() == 1 &&
++               child->list("esp_proposals")->front() == "aes256gcm16-ecp384");
+     }
+     std::string encoded;
+     VERIFY(vici::encodeMessage(msg, encoded));
+@@ -322,6 +325,38 @@ void testListSa()
+     VERIFY(info.bytesIn == 0 && info.bytesOut == 0);
+ }
+ 
++void testUndoState()
++{
++    ikev2::NetworkUndoState st;
++    st.routeDeletes = {{"ip", "-4", "route", "delete", "203.0.113.10/32", "dev", "wlp2s0"},
++                       {"ip", "-4", "route", "delete", "0.0.0.0/1", "dev", "wsikev2"},
++                       {"ip", "-6", "route", "delete", "unreachable", "::/1"}};
++    st.dnsScript = "/opt/windscribe/scripts/update-systemd-resolved";
++    st.dnsScriptEnv = {"is_wireguard=1", "dev=wsikev2", "foreign_option_0=dhcp-option DOMAIN-ROUTE .",
++                       "foreign_option_1=dhcp-option DNS 10.255.255.3"};
++    const std::string text = ikev2::serializeUndoState(st);
++    ikev2::NetworkUndoState back;
++    VERIFY(ikev2::parseUndoState(text, "/opt/windscribe/scripts", back));
++    VERIFY(back.routeDeletes == st.routeDeletes);
++    VERIFY(back.dnsScript == st.dnsScript && back.dnsScriptEnv == st.dnsScriptEnv);
++
++    ikev2::NetworkUndoState empty;
++    VERIFY(ikev2::parseUndoState("", "/opt/windscribe/scripts", empty) && empty.routeDeletes.empty());
++
++    // The file must never become a way to run something else as root.
++    ikev2::NetworkUndoState bad;
++    VERIFY(!ikev2::parseUndoState("route\trm\t-rf\t/\n", "/opt/windscribe/scripts", bad));
++    VERIFY(!ikev2::parseUndoState("route\tip\t-4\troute\tadd\t1.2.3.4/32\tdev\teth0\n", "/opt/windscribe/scripts", bad));
++    VERIFY(!ikev2::parseUndoState("route\tip\t-4\troute\tdelete\t1.2.3.4/32\tdev\te;th0\n", "/opt/windscribe/scripts", bad));
++    VERIFY(!ikev2::parseUndoState("dns\t/tmp/evil.sh\n", "/opt/windscribe/scripts", bad));
++    VERIFY(!ikev2::parseUndoState("dns\t/opt/windscribe/scripts/../../tmp/x\n", "/opt/windscribe/scripts", bad));
++    VERIFY(!ikev2::parseUndoState("dns\t/opt/windscribe/scripts/update-resolv-conf\nenv\tLD_PRELOAD=/tmp/x.so\n",
++                                  "/opt/windscribe/scripts", bad));
++    VERIFY(!ikev2::parseUndoState("env\tdev=wsikev2\n", "/opt/windscribe/scripts", bad));  // env without script
++    VERIFY(!ikev2::parseUndoState("whatever\n", "/opt/windscribe/scripts", bad));
++    VERIFY(!ikev2::parseUndoState("route\tip\t-6\troute\tdelete\tunreachable\t::/0\n", "/opt/windscribe/scripts", bad));
++}
++
+ void testClassifyFailure()
+ {
+     using ikev2::FailureKind;
+@@ -358,6 +393,7 @@ int main()
+     testRouteGet();
+     testListSa();
+     testClassifyFailure();
++    testUndoState();
+ 
+     if (g_failures == 0) {
+         printf("ikev2config.test: all tests passed\n");
+diff --git a/src/installer/gui/linux/debian_package/DEBIAN/prerm b/src/installer/gui/linux/debian_package/DEBIAN/prerm
+index ea251b69..64b5c145 100755
+--- a/src/installer/gui/linux/debian_package/DEBIAN/prerm
++++ b/src/installer/gui/linux/debian_package/DEBIAN/prerm
+@@ -4,6 +4,7 @@ systemctl stop windscribe-helper || true
+ systemctl disable windscribe-helper || true
+ if [ -x /opt/windscribe/helper ]; then
+     /opt/windscribe/helper --reset-mac-addresses || true
++    /opt/windscribe/helper --cleanup-ikev2 || true
+ fi
+ 
+ if [ $1 != "upgrade" ]; then
+@@ -15,4 +16,6 @@ if [ $1 != "upgrade" ]; then
+     rm -rf /var/lib/windscribe
+     rm -rf /etc/windscribe
+     rm -f /usr/bin/windscribe-cli
++    # IKEv2 (custom build): nothing of the private strongSwan instance may outlive the package.
++    rm -f /run/charon.windscribe.*
+ fi
+diff --git a/src/installer/windscribe/linux/usr/lib/systemd/system/windscribe-helper.service b/src/installer/windscribe/linux/usr/lib/systemd/system/windscribe-helper.service
+index 98246037..29ffdd6e 100644
+--- a/src/installer/windscribe/linux/usr/lib/systemd/system/windscribe-helper.service
++++ b/src/installer/windscribe/linux/usr/lib/systemd/system/windscribe-helper.service
+@@ -9,6 +9,10 @@ Type=simple
+ # systemd's default puts /usr/local/{sbin,bin} ahead of these.
+ Environment=PATH=/usr/sbin:/usr/bin:/sbin:/bin
+ ExecStart=/opt/windscribe/helper
++# The IKEv2 tunnel's charon runs in this unit's cgroup and is stopped with the helper. Remove its
++# interface too (its 0/1 + 128/1 routes go with it) so a stopped, crashed or uninstalled helper can
++# never leave traffic routed into a dead tunnel. "-": no error when there is nothing to remove.
++ExecStopPost=-/bin/sh -c 'ip link delete wsikev2 2>/dev/null; exit 0'
+ 
+ [Install]
+ WantedBy=multi-user.target
+diff --git a/tools/linux-ikev2-tests/Dockerfile.host-like b/tools/linux-ikev2-tests/Dockerfile.host-like
+index 15f47036..ba45e5eb 100644
+--- a/tools/linux-ikev2-tests/Dockerfile.host-like
++++ b/tools/linux-ikev2-tests/Dockerfile.host-like
+@@ -2,4 +2,4 @@
+ FROM ubuntu:26.10
+ ENV DEBIAN_FRONTEND=noninteractive
+ RUN apt-get update && apt-get install -y --no-install-recommends charon-systemd libcharon-extra-plugins libcharon-extauth-plugins \
+-    iproute2 ca-certificates procps openssl iputils-ping && rm -rf /var/lib/apt/lists/*
++    iproute2 ca-certificates procps openssl iputils-ping nftables util-linux && rm -rf /var/lib/apt/lists/*
+diff --git a/tools/linux-ikev2-tests/Dockerfile.jammy b/tools/linux-ikev2-tests/Dockerfile.jammy
+index 32b09d17..d5da6354 100644
+--- a/tools/linux-ikev2-tests/Dockerfile.jammy
++++ b/tools/linux-ikev2-tests/Dockerfile.jammy
+@@ -2,4 +2,4 @@
+ FROM ubuntu:22.04
+ ENV DEBIAN_FRONTEND=noninteractive
+ RUN apt-get update && apt-get install -y --no-install-recommends strongswan-charon charon-systemd libcharon-extra-plugins libcharon-extauth-plugins \
+-    libstrongswan-extra-plugins libstrongswan-standard-plugins strongswan-swanctl iproute2 ca-certificates procps openssl iputils-ping && rm -rf /var/lib/apt/lists/*
++    libstrongswan-extra-plugins libstrongswan-standard-plugins strongswan-swanctl iproute2 ca-certificates procps openssl iputils-ping nftables util-linux && rm -rf /var/lib/apt/lists/*
+diff --git a/tools/linux-ikev2-tests/controller_itest.cpp b/tools/linux-ikev2-tests/controller_itest.cpp
+index 46129023..14e0d131 100644
+--- a/tools/linux-ikev2-tests/controller_itest.cpp
++++ b/tools/linux-ikev2-tests/controller_itest.cpp
+@@ -8,7 +8,14 @@
+ #include <cstdio>
+ #include <cstdlib>
+ #include <string>
++#include <cstring>
++#include <grp.h>
++#include <sys/socket.h>
++#include <sys/stat.h>
++#include <sys/un.h>
++#include <sys/wait.h>
+ #include <thread>
++#include <unistd.h>
+ #include <vector>
+ #include <spdlog/spdlog.h>
+ 
+@@ -25,6 +32,89 @@ static bool sh(const std::string &cmd)
+     return system(cmd.c_str()) == 0;
+ }
+ 
++static const char *kFakeDns = "/opt/windscribe/scripts/fake-dns";
++
++static bool modeIs(const std::string &path, mode_t mode)
++{
++    struct stat st;
++    if (stat(path.c_str(), &st) != 0) {
++        printf("missing: %s\n", path.c_str());
++        return false;
++    }
++    printf("%s mode %o\n", path.c_str(), st.st_mode & 07777);
++    return (st.st_mode & 07777) == mode;
++}
++
++// Forks, drops to nobody and tries to connect() to a unix socket.
++static bool unprivilegedCanConnect(const char *path)
++{
++    const pid_t pid = fork();
++    if (pid == 0) {
++        if (setgroups(0, nullptr) != 0 || setgid(65534) != 0 || setuid(65534) != 0) {
++            _exit(2);
++        }
++        const int fd = socket(AF_UNIX, SOCK_STREAM, 0);
++        struct sockaddr_un addr = {};
++        addr.sun_family = AF_UNIX;
++        strncpy(addr.sun_path, path, sizeof(addr.sun_path) - 1);
++        _exit(connect(fd, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) == 0 ? 0 : 1);
++    }
++    int status = 0;
++    waitpid(pid, &status, 0);
++    printf("unprivileged connect to %s: exit %d\n", path, WEXITSTATUS(status));
++    return WIFEXITED(status) && WEXITSTATUS(status) == 0;
++}
++
++static bool waitConnected(Ikev2Controller &ctl, std::string &vip, std::vector<std::string> &dns)
++{
++    Ikev2ServiceState state = kIkev2StateNone;
++    Ikev2ErrorCode err = kIkev2ErrorNone;
++    unsigned long long in = 0, out = 0;
++    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(40);
++    do {
++        std::this_thread::sleep_for(std::chrono::milliseconds(250));
++        ctl.status(state, err, vip, dns, in, out);
++    } while (state == kIkev2StateConnecting && std::chrono::steady_clock::now() < deadline);
++    return state == kIkev2StateConnected;
++}
++
++// A helper that dies with the tunnel up must be fully cleaned up by the next helper's cleanupStale().
++static int crashTest(char **argv)
++{
++    auto &ctl = Ikev2Controller::instance();
++    ctl.cleanupStale();
++    sh(std::string("rm -f /tmp/dns.log"));
++    const pid_t child = fork();
++    if (child == 0) {
++        Ikev2ErrorCode err;
++        std::string vip;
++        std::vector<std::string> dns;
++        if (!ctl.start(argv[2], argv[3], argv[4], argv[5], err) || !waitConnected(ctl, vip, dns) ||
++            !ctl.configureNetwork(dns, kFakeDns)) {
++            _exit(1);
++        }
++        _exit(0);  // "crash": no stop()
++    }
++    int status = 0;
++    waitpid(child, &status, 0);
++    VERIFY(WIFEXITED(status) && WEXITSTATUS(status) == 0);
++    VERIFY(sh("ip link show dev wsikev2 >/dev/null"));              // left behind
++    VERIFY(sh(std::string("ip -4 route show | grep -q '^") + argv[3] + " '"));
++    VERIFY(sh("grep -q '^up wsikev2' /tmp/dns.log"));
++    VERIFY(modeIs("/run/charon.windscribe.state", 0600));
++
++    ctl.cleanupStale();                                              // the next helper's start
++    VERIFY(!sh("ip link show dev wsikev2 2>/dev/null"));
++    VERIFY(!sh("ip -4 route show | grep -q wsikev2"));
++    VERIFY(!sh(std::string("ip -4 route show | grep -q '^") + argv[3] + " '"));
++    VERIFY(sh("grep -q '^down wsikev2' /tmp/dns.log"));             // DNS restored
++    VERIFY(!sh("ip -6 route show | grep -q '^unreachable ::/1'"));
++    VERIFY(sh("test \"$(pgrep -c charon)\" = 1 && test ! -e /run/charon.windscribe.state"));
++    VERIFY(sh("test -z \"$(ip xfrm state)\""));
++    printf(g_failures == 0 ? "CONTROLLER ITEST (crash) PASSED\n" : "CONTROLLER ITEST (crash) FAILED\n");
++    return g_failures == 0 ? 0 : 1;
++}
++
+ int main(int argc, char **argv)
+ {
+     if (argc != 6) {
+@@ -33,6 +123,9 @@ int main(int argc, char **argv)
+     }
+     const std::string expect = argv[1];
+     spdlog::set_level(spdlog::level::debug);
++    if (expect == "crash") {
++        return crashTest(argv);
++    }
+ 
+     auto &ctl = Ikev2Controller::instance();
+     ctl.cleanupStale();
+@@ -58,10 +151,28 @@ int main(int argc, char **argv)
+         VERIFY(vip.rfind("10.200.0.", 0) == 0);
+         VERIFY(dns.size() == 1 && dns.front() == "10.255.255.1");
+         VERIFY(sh("ip -4 addr show dev wsikev2 | grep -q " + vip));
+-        VERIFY(ctl.configureNetwork(dns, std::string()));  // no DNS script in the test container
++        sh("rm -f /tmp/dns.log");
++        VERIFY(ctl.configureNetwork(dns, kFakeDns));
++        VERIFY(sh("grep -q '^up wsikev2 .*DNS 10.255.255.1' /tmp/dns.log"));
++        // Privacy: only root can read or drive anything of the private charon.
++        VERIFY(modeIs("/run/charon.windscribe.log", 0600));
++        VERIFY(modeIs("/run/charon.windscribe.conf", 0600));
++        // Only DNS server addresses: strongSwan 5.9's file fallback recreates it 0644, which is fine.
++        VERIFY(modeIs("/run/charon.windscribe.dns", 0600) || modeIs("/run/charon.windscribe.dns", 0644));
++        VERIFY(modeIs("/run/charon.windscribe.state", 0600));
++        VERIFY(modeIs("/run/charon.windscribe.vici", 0600));
++        // The password is never written anywhere or visible on a command line.
++        VERIFY(!sh(std::string("grep -rqs '") + argv[5] + "' /run/charon.windscribe.* /tmp/dns.log"));
++        VERIFY(!sh(std::string("ps -eo args | grep -v -e grep -e controller_itest | grep -q '") + argv[5] + "'"));
++        // An unprivileged user cannot connect to the control socket.
++        VERIFY(!unprivilegedCanConnect("/run/charon.windscribe.vici"));
+         VERIFY(sh("ip -4 route show | grep -q '^0.0.0.0/1 dev wsikev2'"));
+         VERIFY(sh("ip -4 route show | grep -q '^128.0.0.0/1 dev wsikev2'"));
+         VERIFY(sh(std::string("ip -4 route show | grep -q '^") + argv[3] + " '"));
++        // IPv6 to the internet must not leave outside the IPv4-only tunnel.
++        VERIFY(sh("ip -6 route show | grep -q '^unreachable ::/1'"));
++        VERIFY(sh("ip -6 route show | grep -q '^unreachable 8000::/1'"));
++        VERIFY(sh("ip -6 route get 2001:db8::1 2>&1 | grep -q -i -e unreachable -e 'no route to host'"));
+         // Data path: 10.250.0.1 lives on the responder's loopback and is only reachable through the
+         // tunnel (0/1 -> wsikev2 -> ESP -> responder).
+         VERIFY(sh("ping -c 3 -W 2 10.250.0.1"));
+@@ -72,6 +183,8 @@ int main(int argc, char **argv)
+         VERIFY(state == kIkev2StateConnected && in > 0 && out > 0);
+         // The encrypted packets carry the kill-switch mark.
+         VERIFY(sh("ip xfrm state | grep -q 'output-mark 0xafc8'"));
++        // ...and pass a kill-switch-style firewall only through that mark, with nothing dropped.
++        VERIFY(sh(std::string("bash /it/killswitch_check.sh ") + argv[3]));
+     } else if (expect == "auth") {
+         VERIFY(state == kIkev2StateError && err == kIkev2ErrorAuth);
+     } else if (expect == "cert") {
+@@ -82,9 +195,13 @@ int main(int argc, char **argv)
+     }
+ 
+     VERIFY(ctl.stop());
++    if (expect == "ok") {
++        VERIFY(sh("grep -q '^down wsikev2' /tmp/dns.log"));   // DNS restored on disconnect
++    }
+     VERIFY(!sh("ip link show dev wsikev2 2>/dev/null"));
+     VERIFY(!sh("ip -4 route show | grep -q wsikev2"));
+     VERIFY(!sh(std::string("ip -4 route show | grep -q '^") + argv[3] + " '"));
++    VERIFY(!sh("ip -6 route show | grep -q '^unreachable ::/1'"));
+     // Only the responder's charon may remain.
+     VERIFY(sh("test \"$(pgrep -c charon)\" = 1 && test ! -e /run/charon.windscribe.vici && test ! -e /run/charon.windscribe.pid"));
+     VERIFY(sh("test -z \"$(ip xfrm state)\" && test -z \"$(ip xfrm policy | grep -v 'socket')\""));
+diff --git a/tools/linux-ikev2-tests/killswitch_check.sh b/tools/linux-ikev2-tests/killswitch_check.sh
+new file mode 100755
+index 00000000..66c8a400
+--- /dev/null
++++ b/tools/linux-ikev2-tests/killswitch_check.sh
+@@ -0,0 +1,30 @@
++#!/bin/bash
++# Called while the IKEv2 tunnel is up. Installs the same OUTPUT allow-list the helper's kill switch uses
++# for the VPN server (policy drop; tunnel interface; server only for gid 0 / no-uid / our marks) and
++# sends traffic through the tunnel as an unprivileged user. The encrypted packets keep that user's
++# socket, so they can only pass through the IKEv2 mark rule.
++set -u
++SERVER=$1
++nft -f - <<NFT
++table inet ks {
++    chain out {
++        type filter hook output priority 0; policy drop;
++        oifname "lo" accept
++        oifname "wsikev2" accept
++        ip daddr $SERVER meta skgid 0 accept
++        ip daddr $SERVER meta skuid != 0-4294967294 accept
++        ip daddr $SERVER meta mark 45000 counter accept comment "ikev2"
++        counter drop comment "dropped"
++    }
++}
++NFT
++for i in 1 2 3; do
++    setpriv --reuid=65534 --regid=65534 --clear-groups bash -c 'echo leak-test > /dev/udp/10.250.0.1/9' 2>/dev/null
++done
++sleep 0.5
++nft list table inet ks
++ikev2=$(nft list table inet ks | grep 'comment "ikev2"' | grep -o 'packets [0-9]*' | cut -d' ' -f2)
++dropped=$(nft list table inet ks | grep 'comment "dropped"' | grep -o 'packets [0-9]*' | cut -d' ' -f2)
++nft delete table inet ks
++echo "ikev2-mark packets=$ikev2 dropped=$dropped"
++[ "${ikev2:-0}" -ge 3 ] && [ "${dropped:-1}" -eq 0 ]
+diff --git a/tools/linux-ikev2-tests/run_controller_itest.sh b/tools/linux-ikev2-tests/run_controller_itest.sh
+index 7a12c6e6..e81c7c8a 100755
+--- a/tools/linux-ikev2-tests/run_controller_itest.sh
++++ b/tools/linux-ikev2-tests/run_controller_itest.sh
+@@ -133,6 +133,14 @@ if [ "$CHARON" != /usr/sbin/charon-systemd ]; then
+     chmod a-x /usr/sbin/charon-systemd
+ fi
+ 
++# Stand-in for the app's DNS scripts (same location and env contract); records up/down calls.
++mkdir -p /opt/windscribe/scripts
++cat > /opt/windscribe/scripts/fake-dns <<'EOF'
++#!/bin/sh
++echo "$script_type $dev $foreign_option_1" >> /tmp/dns.log
++EOF
++chmod 755 /opt/windscribe/scripts/fake-dns
++
+ rc=0
+ run() {
+     local name=$1; shift
+@@ -143,8 +151,9 @@ run ok     ok   test-001.example.com      10.99.0.1 testuser testpass
+ run auth   auth test-001.example.com      10.99.0.1 testuser wrongpass
+ run cert   cert untrusted.example.com     10.99.0.1 testuser testpass
+ run idr    fail wrong-name.example.com    10.99.0.1 testuser testpass
++run crash  crash test-001.example.com     10.99.0.1 testuser testpass
+ 
+-for f in ok auth cert idr; do
++for f in ok auth cert idr crash; do
+     echo "---- client charon log: $f ----"; grep -v "loaded certificate" $WORK/client-$f.log || true
+ done
+ echo "---- responder log ----"; cat $WORK/srv/charon.log

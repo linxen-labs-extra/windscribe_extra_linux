@@ -1,0 +1,54 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "Windscribe Fork (local)" <fork@localhost>
+Date: Fri, 27 Nov 2026 18:00:17 -0500
+Subject: [PATCH 7/7] linux-ikev2-tests: parametrize source/output paths
+
+build_controller_itest.sh takes SRC, ITEST_DIR and OUT from the
+environment so CI can build the leak tests from any checkout; the Go
+overlay Dockerfile takes the base image as a build argument.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ tools/linux-ikev2-tests/Dockerfile.builder-go125  | 7 ++++---
+ tools/linux-ikev2-tests/build_controller_itest.sh | 6 +++---
+ 2 files changed, 7 insertions(+), 6 deletions(-)
+
+diff --git a/tools/linux-ikev2-tests/Dockerfile.builder-go125 b/tools/linux-ikev2-tests/Dockerfile.builder-go125
+index 5b1e7943..784b2e8d 100644
+--- a/tools/linux-ikev2-tests/Dockerfile.builder-go125
++++ b/tools/linux-ikev2-tests/Dockerfile.builder-go125
+@@ -1,6 +1,7 @@
+-# Extends the upstream builder image (Desktop-App/Dockerfile, Ubuntu 22.04) with a Go toolchain new
+-# enough for the amneziawg-go dependency at v2.25.8 (go.mod requires >= 1.25; upstream pins 1.22.5).
+-FROM ws-builder
++# Extends the upstream builder image (Desktop-App/Dockerfile of the version being built) with a Go
++# toolchain new enough for amneziawg-go (go.mod requires >= 1.25; upstream v2.25.8 pins 1.22.5).
++ARG BASE=ws-builder
++FROM ${BASE}
+ RUN wget -q https://go.dev/dl/go1.25.14.linux-amd64.tar.gz \
+     && echo "a21ae5633a269bcd7e90cf767e48225633795e99d831742cbf3397064fee7712  go1.25.14.linux-amd64.tar.gz" | sha256sum -c - \
+     && rm -rf /usr/local/go && tar -C /usr/local -xzf go1.25.14.linux-amd64.tar.gz \
+diff --git a/tools/linux-ikev2-tests/build_controller_itest.sh b/tools/linux-ikev2-tests/build_controller_itest.sh
+index 6b1edd4e..ac306e48 100755
+--- a/tools/linux-ikev2-tests/build_controller_itest.sh
++++ b/tools/linux-ikev2-tests/build_controller_itest.sh
+@@ -1,16 +1,16 @@
+ #!/bin/bash
+ # Builds controller_itest inside the builder container from the fork's real helper sources.
+ set -e
+-SRC=/w/Desktop-App/src
++SRC=${SRC:-/w/Desktop-App/src}
+ V=/w/vcpkg/installed-ws-x64-linux/ws-x64-linux
+ g++ -std=c++17 -O1 -g -Wall -Wno-deprecated-declarations -Wno-cpp -Wno-unused-function \
+   -DSPDLOG_COMPILED_LIB -DSPDLOG_FMT_EXTERNAL -DWS_LINUX_RUN_DIR='"/var/run/windscribe"' -DWS_LINUX_INSTALL_DIR='"/opt/windscribe"' \
+   -DWS_PRODUCT_NAME='"Windscribe"' -DWS_PRODUCT_NAME_LOWER='"windscribe"' \
+   -I$SRC/helper/linux -I$SRC/helper/common -I$SRC/client/client-common -I$V/include \
+-  /w/itest/controller_itest.cpp \
++  ${ITEST_DIR:-/w/itest}/controller_itest.cpp \
+   $SRC/helper/linux/ikev2/ikev2_config.cpp $SRC/helper/linux/ikev2/ikev2_controller.cpp \
+   $SRC/helper/linux/ikev2/vici_client.cpp $SRC/helper/linux/ikev2/vici_message.cpp \
+   $SRC/helper/linux/utils.cpp $SRC/helper/common/io_posix.cpp $SRC/helper/common/spawn_posix.cpp \
+   $SRC/helper/common/validation_posix.cpp $SRC/client/client-common/types/ipaddress.cpp \
+-  -L$V/lib -lspdlog -lfmt -lskyr-url -lpthread -o /w/testbin/controller_itest
++  -L$V/lib -lspdlog -lfmt -lskyr-url -lpthread -o ${OUT:-/w/testbin}/controller_itest
+ echo BUILT

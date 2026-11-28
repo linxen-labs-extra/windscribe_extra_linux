@@ -1,0 +1,912 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "Windscribe Fork (local)" <fork@localhost>
+Date: Fri, 27 Nov 2026 16:52:57 -0500
+Subject: [PATCH 2/7] IKEv2 (Linux): fix DNS capture, failure classification,
+ add tests
+
+- resolve plugin: point resolvconf at a private recorder script. Without
+  it strongSwan 6 calls the system resolvconf (resolvectl on Ubuntu) and
+  would change host DNS; the app applies DNS through its own scripts.
+- Mark encrypted packets (set_mark_out) and allow that mark in the
+  kill-switch firewall: ESP keeps the uid of the sending app otherwise.
+- Only report bad credentials when EAP failed or the server had already
+  authenticated itself; detect a running legacy system charon.
+- helper IO: implement readFile/removeFile, declared but never defined.
+- tests: strategy tests now expect IKEv2 on Linux; sealed end-to-end
+  harness in tools/linux-ikev2-tests (no host network access).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../ikev2/ikev2connection_linux.cpp           |   3 +-
+ .../tests/connectionattemptstrategy.test.cpp  |  12 +-
+ src/helper/common/io_posix.cpp                |  33 ++++
+ src/helper/linux/firewallcontroller.cpp       |   1 +
+ src/helper/linux/ikev2/ikev2_config.cpp       |  39 +++-
+ src/helper/linux/ikev2/ikev2_config.h         |   4 +
+ src/helper/linux/ikev2/ikev2_controller.cpp   |  26 ++-
+ src/helper/linux/network_marks.h              |   5 +
+ src/helper/linux/tests/ikev2config.test.cpp   |  17 +-
+ .../Dockerfile.builder-go125                  |   7 +
+ tools/linux-ikev2-tests/Dockerfile.host-like  |   5 +
+ tools/linux-ikev2-tests/Dockerfile.jammy      |   5 +
+ tools/linux-ikev2-tests/README.md             |  22 +++
+ .../build_controller_itest.sh                 |  16 ++
+ tools/linux-ikev2-tests/controller_itest.cpp  |  94 ++++++++++
+ .../linux-ikev2-tests/run_controller_itest.sh | 151 ++++++++++++++++
+ tools/linux-ikev2-tests/run_unit_tests.sh     |  15 ++
+ tools/linux-ikev2-tests/vici_itest.cpp        | 168 ++++++++++++++++++
+ 18 files changed, 602 insertions(+), 21 deletions(-)
+ create mode 100644 tools/linux-ikev2-tests/Dockerfile.builder-go125
+ create mode 100644 tools/linux-ikev2-tests/Dockerfile.host-like
+ create mode 100644 tools/linux-ikev2-tests/Dockerfile.jammy
+ create mode 100644 tools/linux-ikev2-tests/README.md
+ create mode 100755 tools/linux-ikev2-tests/build_controller_itest.sh
+ create mode 100644 tools/linux-ikev2-tests/controller_itest.cpp
+ create mode 100755 tools/linux-ikev2-tests/run_controller_itest.sh
+ create mode 100755 tools/linux-ikev2-tests/run_unit_tests.sh
+ create mode 100644 tools/linux-ikev2-tests/vici_itest.cpp
+
+diff --git a/src/client/engine/engine/connectionmanager/connectors/ikev2/ikev2connection_linux.cpp b/src/client/engine/engine/connectionmanager/connectors/ikev2/ikev2connection_linux.cpp
+index 90c7a4d6..5aa16a19 100644
+--- a/src/client/engine/engine/connectionmanager/connectors/ikev2/ikev2connection_linux.cpp
++++ b/src/client/engine/engine/connectionmanager/connectors/ikev2/ikev2connection_linux.cpp
+@@ -87,7 +87,8 @@ void IKEv2Connection_linux::run()
+     Ikev2ErrorCode startError = kIkev2ErrorNone;
+     if (!helper_->startIkev2(descr_.hostname, descr_.ip, username(), password(), startError)) {
+         if (startError == kIkev2ErrorCharonMissing) {
+-            qCCritical(LOG_IKEV2) << "strongSwan is not installed (need strongswan-charon or charon-systemd, and libcharon-extra-plugins)";
++            qCCritical(LOG_IKEV2) << "strongSwan is not installed (need strongswan-charon or charon-systemd, strongswan-swanctl, "
++                                     "libstrongswan-standard-plugins and libcharon-extauth-plugins)";
+         } else {
+             qCCritical(LOG_IKEV2) << "Helper could not start the IKEv2 connection, error" << (int)startError;
+         }
+diff --git a/src/client/engine/engine/connectionmanager/tests/connectionattemptstrategy.test.cpp b/src/client/engine/engine/connectionmanager/tests/connectionattemptstrategy.test.cpp
+index 7a15da70..a88ef5e8 100644
+--- a/src/client/engine/engine/connectionmanager/tests/connectionattemptstrategy.test.cpp
++++ b/src/client/engine/engine/connectionmanager/tests/connectionattemptstrategy.test.cpp
+@@ -506,14 +506,9 @@ void TestConnectionAttemptStrategy::testFactoryManualWireguardSubstitutedToIkev2
+ 
+     QVERIFY(!strategy->isAutomaticMode());
+     const CurrentConnectionDescr descr = strategy->getCurrentConnectionSettings();
+-#ifdef Q_OS_LINUX
+-    // IKEv2 is unsupported on Linux; the substitution falls through to OpenVPN UDP.
+-    QCOMPARE(descr.protocol, types::Protocol(types::Protocol::OPENVPN_UDP));
+-    QCOMPARE(descr.port, 443u);
+-#else
++    // IKEv2 is supported on every platform (Linux via the custom strongSwan backend).
+     QCOMPARE(descr.protocol, types::Protocol(types::Protocol::IKEV2));
+     QCOMPARE(descr.port, 500u);
+-#endif
+ }
+ 
+ void TestConnectionAttemptStrategy::testFactoryManualWireguardSubstitutionSkipsIkev2UnderLockdown()
+@@ -689,13 +684,8 @@ void TestConnectionAttemptStrategy::testFactoryManualWireguardSubstitutionEmptyP
+ {
+     auto li = makeLocationInfo();
+     auto portMap = makePortMap({types::Protocol::WIREGUARD, types::Protocol::IKEV2, types::Protocol::OPENVPN_UDP});
+-#ifdef Q_OS_LINUX
+-    // The lookup skips unsupported IKEv2 on Linux; exercise the empty-ports guard on the UDP item.
+-    portMap.items()[2].ports = {};
+-#else
+     portMap.items()[1].ports = {};
+     portMap.items()[2].ports = {1194};
+-#endif
+ 
+     ConnectionAttemptStrategyFactory factory;
+     QScopedPointer<IConnectionAttemptStrategy> strategy(
+diff --git a/src/helper/common/io_posix.cpp b/src/helper/common/io_posix.cpp
+index d50a8b27..18448194 100644
+--- a/src/helper/common/io_posix.cpp
++++ b/src/helper/common/io_posix.cpp
+@@ -57,6 +57,39 @@ bool ensureRootOwnedFile(const std::string &path, int mode)
+     return ok;
+ }
+ 
++bool readFile(const std::string &path, std::string &content)
++{
++    // O_CLOEXEC: see ensureRootOwnedFile. Reads into a local buffer so content stays untouched on error.
++    int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
++    if (fd < 0) {
++        return false;
++    }
++    std::string data;
++    char buf[8192];
++    for (;;) {
++        const ssize_t n = ::read(fd, buf, sizeof(buf));
++        if (n < 0) {
++            if (errno == EINTR) {
++                continue;
++            }
++            close(fd);
++            return false;
++        }
++        if (n == 0) {
++            break;
++        }
++        data.append(buf, static_cast<size_t>(n));
++    }
++    close(fd);
++    content.swap(data);
++    return true;
++}
++
++bool removeFile(const std::string &path)
++{
++    return unlink(path.c_str()) == 0 || errno == ENOENT;
++}
++
+ namespace {
+ // Two overloads absorb the XSI-vs-GNU strerror_r() return-type split:
+ //   XSI (macOS, POSIX):  int strerror_r(int, char *, size_t)   — writes buf, returns 0/errno
+diff --git a/src/helper/linux/firewallcontroller.cpp b/src/helper/linux/firewallcontroller.cpp
+index 170d2f3e..984eb38a 100644
+--- a/src/helper/linux/firewallcontroller.cpp
++++ b/src/helper/linux/firewallcontroller.cpp
+@@ -108,6 +108,7 @@ std::string FirewallController::buildFirewallRules(const FirewallConfig &config,
+         // This is necessary because wg packets have uid/gid of the app that created the packet, not wg itself.
+         out("ip daddr " + ip + "/32 meta mark " + std::to_string(marks::kWireGuardFwMark) + " accept");
+         out("ip daddr " + ip + "/32 meta mark " + std::to_string(marks::kOpenVpnFwMark) + " accept");
++        out("ip daddr " + ip + "/32 meta mark " + std::to_string(marks::kIkev2FwMark) + " accept");
+     }
+ 
+     for (const auto &i : config.allowedIps) {
+diff --git a/src/helper/linux/ikev2/ikev2_config.cpp b/src/helper/linux/ikev2/ikev2_config.cpp
+index 328eab0c..ee9b14c5 100644
+--- a/src/helper/linux/ikev2/ikev2_config.cpp
++++ b/src/helper/linux/ikev2/ikev2_config.cpp
+@@ -4,6 +4,8 @@
+ #include <cctype>
+ #include <sstream>
+ 
++#include "../network_marks.h"
++
+ namespace ikev2 {
+ 
+ namespace {
+@@ -48,6 +50,7 @@ DaemonPaths makeDaemonPaths(const std::string &prefix)
+     p.confFile = prefix + ".conf";
+     p.viciSocket = prefix + ".vici";
+     p.resolvFile = prefix + ".dns";
++    p.resolvconfScript = prefix + ".resolvconf";
+     p.logFile = prefix + ".log";
+     p.pidFile = prefix + ".pid";
+     return p;
+@@ -83,10 +86,14 @@ std::string buildStrongswanConf(const DaemonPaths &paths)
+          "        vici {\n"
+          "            socket = unix://" << paths.viciSocket << "\n"
+          "        }\n"
++         // The resolve plugin would otherwise run the system's resolvconf (on Ubuntu: resolvectl) and
++         // change the host's DNS behind the app's back. Point it at our recorder script instead; it
++         // is run through /bin/sh so a noexec /run doesn't matter. "file" covers strongSwan versions
++         // that fall back to writing a file when the command is not an existing path.
+          "        resolve {\n"
+          "            file = " << paths.resolvFile << "\n"
+          "            resolvconf {\n"
+-         "                path = /nonexistent/resolvconf\n"
++         "                path = /bin/sh " << paths.resolvconfScript << "\n"
+          "            }\n"
+          "        }\n"
+          "        revocation {\n"
+@@ -127,6 +134,22 @@ std::string buildStrongswanConf(const DaemonPaths &paths)
+     return c.str();
+ }
+ 
++std::string buildResolvconfScript(const DaemonPaths &paths)
++{
++    // Called by charon as "<script> -a <iface>" with "nameserver X" lines on stdin, and
++    // "<script> -d <iface>" when the servers are removed.
++    std::ostringstream c;
++    c << "#!/bin/sh\n"
++         "# Generated by the Windscribe helper: records IKEv2 DNS servers for the app; never edits system DNS.\n"
++         "f='" << paths.resolvFile << "'\n"
++         "case \"$1\" in\n"
++         "    -a) grep '^nameserver ' >> \"$f\" ;;\n"
++         "    -d) : > \"$f\" ;;\n"
++         "esac\n"
++         "exit 0\n";
++    return c.str();
++}
++
+ vici::Section buildLoadConnMessage(const ConnParams &params)
+ {
+     // Algorithms mirror the official clients: Windows sets GCMAES256 / SHA384 / ECP384 (+PFS ECP384),
+@@ -149,6 +172,8 @@ vici::Section buildLoadConnMessage(const ConnParams &params)
+     child.add("mode", "tunnel");
+     child.add("if_id_in", ifId.str());
+     child.add("if_id_out", ifId.str());
++    // Lets the kill-switch firewall recognise the encrypted packets (see marks::kIkev2FwMark).
++    child.add("set_mark_out", std::to_string(marks::kIkev2FwMark));
+     child.add("dpd_action", "clear");
+     child.add("start_action", "none");
+     child.add("close_action", "none");
+@@ -419,8 +444,16 @@ FailureKind classifyFailure(const std::string &charonLog)
+         has("does not match to")) {
+         return FailureKind::ServerCertificate;
+     }
+-    if (has("received AUTHENTICATION_FAILED notify") || has("EAP method EAP_MSCHAPV2 failed") ||
+-        has("received EAP_FAILURE") || has("EAP-MS-CHAPv2 failed")) {
++    // Credentials are only to blame when the EAP exchange itself failed, or when the server rejected
++    // us after it had authenticated itself (i.e. while checking our EAP identity). An
++    // AUTHENTICATION_FAILED before that means the server refused the connection for another reason
++    // (e.g. no configuration for the identity we asked for) and must not read as "wrong password".
++    if (has("EAP-MS-CHAPv2 failed") || has("EAP_MSCHAPV2 method failed") || has("EAP method EAP_MSCHAPV2 failed") ||
++        has("received EAP_FAILURE")) {
++        return FailureKind::Authentication;
++    }
++    const bool serverAuthenticated = charonLog.find("' with ") != std::string::npos && has(" successful");
++    if (has("received AUTHENTICATION_FAILED notify") && serverAuthenticated) {
+         return FailureKind::Authentication;
+     }
+     if (has("giving up after") || has("peer not responding") || has("unable to resolve") ||
+diff --git a/src/helper/linux/ikev2/ikev2_config.h b/src/helper/linux/ikev2/ikev2_config.h
+index 359c2b39..38acadbf 100644
+--- a/src/helper/linux/ikev2/ikev2_config.h
++++ b/src/helper/linux/ikev2/ikev2_config.h
+@@ -28,12 +28,16 @@ struct DaemonPaths {
+     std::string confFile;     // generated strongswan.conf
+     std::string viciSocket;   // unix socket path (without the unix:// prefix)
+     std::string resolvFile;   // where the resolve plugin writes the server-pushed DNS servers
++    std::string resolvconfScript;  // stand-in "resolvconf" the resolve plugin calls (see .cpp)
+     std::string logFile;      // charon log
+     std::string pidFile;      // pid of the charon we spawned
+ };
+ DaemonPaths makeDaemonPaths(const std::string &prefix = kDefaultPathPrefix);
+ 
+ std::string buildStrongswanConf(const DaemonPaths &paths);
++// Shell script given to the resolve plugin as its resolvconf command. It only records the pushed DNS
++// servers in paths.resolvFile; the system resolver configuration is never touched by charon.
++std::string buildResolvconfScript(const DaemonPaths &paths);
+ 
+ struct ConnParams {
+     std::string remoteId;   // server hostname; must match the server certificate
+diff --git a/src/helper/linux/ikev2/ikev2_controller.cpp b/src/helper/linux/ikev2/ikev2_controller.cpp
+index 1a8c58a8..727add32 100644
+--- a/src/helper/linux/ikev2/ikev2_controller.cpp
++++ b/src/helper/linux/ikev2/ikev2_controller.cpp
+@@ -129,16 +129,35 @@ bool Ikev2Controller::start(const std::string &remoteId, const std::string &serv
+ 
+     const std::string charonPath = findCharon();
+     if (charonPath.empty()) {
+-        spdlog::error("IKEv2: strongSwan charon not found. Install the strongswan-charon (or charon-systemd) "
+-                      "and libcharon-extra-plugins packages.");
++        spdlog::error("IKEv2: strongSwan charon not found. Install strongswan-charon (or charon-systemd), "
++                      "strongswan-swanctl, libstrongswan-standard-plugins and libcharon-extauth-plugins.");
+         error = kIkev2ErrorCharonMissing;
+         return false;
+     }
+ 
++    // Plain charon (not charon-systemd) insists on /run/charon.pid, so it cannot start while the
++    // legacy "ipsec" starter runs a system-wide charon. Say so instead of failing obscurely.
++    if (charonPath.find("charon-systemd") == std::string::npos) {
++        std::string pidText;
++        if (IO::readFile("/run/charon.pid", pidText)) {
++            pid_t other = 0;
++            try {
++                other = static_cast<pid_t>(std::stol(pidText));
++            } catch (...) {
++            }
++            if (other > 0 && kill(other, 0) == 0) {
++                spdlog::error("IKEv2: a system-wide strongSwan charon is running (/run/charon.pid). Install "
++                              "charon-systemd so Windscribe can run its own instance alongside it.");
++                return false;
++            }
++        }
++    }
++
+     IO::removeFile(paths_.viciSocket);
+     IO::removeFile(paths_.logFile);
+     if (!IO::writeFile(paths_.confFile, ikev2::buildStrongswanConf(paths_), 0600) ||
+-        !IO::writeFile(paths_.resolvFile, std::string(), 0600)) {
++        !IO::writeFile(paths_.resolvFile, std::string(), 0600) ||
++        !IO::writeFile(paths_.resolvconfScript, ikev2::buildResolvconfScript(paths_), 0700)) {
+         spdlog::error("IKEv2: cannot write charon configuration");
+         return false;
+     }
+@@ -520,6 +539,7 @@ bool Ikev2Controller::stopLocked()
+     IO::removeFile(paths_.viciSocket);
+     IO::removeFile(paths_.pidFile);
+     IO::removeFile(paths_.resolvFile);
++    IO::removeFile(paths_.resolvconfScript);
+ 
+     started_ = false;
+     everEstablished_ = false;
+diff --git a/src/helper/linux/network_marks.h b/src/helper/linux/network_marks.h
+index 4527b8fb..aeb0f278 100644
+--- a/src/helper/linux/network_marks.h
++++ b/src/helper/linux/network_marks.h
+@@ -17,4 +17,9 @@ constexpr uint32_t kInitialRoutingTableId = 51820;
+ // fwmark OpenVPN applies to its own packets (--mark); matched by the kill-switch firewall.
+ constexpr uint32_t kOpenVpnFwMark = 20310;
+ 
++// Netfilter mark the kernel puts on IKEv2 packets after outbound IPsec processing (strongSwan
++// set_mark_out). The encrypted packets otherwise keep the socket/uid of the application that sent the
++// plaintext, so the kill-switch firewall could not tell them apart; matched like the marks above.
++constexpr uint32_t kIkev2FwMark = 45000;
++
+ } // namespace marks
+diff --git a/src/helper/linux/tests/ikev2config.test.cpp b/src/helper/linux/tests/ikev2config.test.cpp
+index e6beb25e..0f56c442 100644
+--- a/src/helper/linux/tests/ikev2config.test.cpp
++++ b/src/helper/linux/tests/ikev2config.test.cpp
+@@ -143,6 +143,10 @@ void testStrongswanConf()
+     const std::string conf = ikev2::buildStrongswanConf(paths);
+     VERIFY(contains(conf, "socket = unix:///run/charon.test.vici"));
+     VERIFY(contains(conf, "file = /run/charon.test.dns"));
++    VERIFY(contains(conf, "path = /bin/sh /run/charon.test.resolvconf"));
++    const std::string script = ikev2::buildResolvconfScript(paths);
++    VERIFY(contains(script, "f='/run/charon.test.dns'"));
++    VERIFY(!contains(script, "resolvectl") && !contains(script, "/etc/"));
+     VERIFY(contains(conf, "path = /run/charon.test.log"));
+     VERIFY(contains(conf, "install_routes = no"));
+     VERIFY(contains(conf, "install_virtual_ip_on = wsikev2"));
+@@ -161,7 +165,7 @@ void testStrongswanConf()
+     VERIFY(depth == 0 && !negative);
+     // AppArmor: every file charon touches must match /run/charon.*
+     const auto def = ikev2::makeDaemonPaths();
+-    for (const auto *p : {&def.confFile, &def.viciSocket, &def.resolvFile, &def.logFile}) {
++    for (const auto *p : {&def.confFile, &def.viciSocket, &def.resolvFile, &def.logFile, &def.resolvconfScript}) {
+         VERIFY(p->rfind("/run/charon.", 0) == 0 && p->find('/', 5) == std::string::npos);
+     }
+ }
+@@ -192,6 +196,7 @@ void testLoadConn()
+         VERIFY(child->list("remote_ts") && child->list("remote_ts")->front() == "0.0.0.0/0");
+         VERIFY(*child->get("if_id_in") == std::to_string(ikev2::kIfId));
+         VERIFY(*child->get("if_id_out") == std::to_string(ikev2::kIfId));
++        VERIFY(child->get("set_mark_out") && *child->get("set_mark_out") == "45000");
+     }
+     std::string encoded;
+     VERIFY(vici::encodeMessage(msg, encoded));
+@@ -320,8 +325,14 @@ void testListSa()
+ void testClassifyFailure()
+ {
+     using ikev2::FailureKind;
+-    VERIFY(ikev2::classifyFailure("received AUTHENTICATION_FAILED notify error") == FailureKind::Authentication);
+-    VERIFY(ikev2::classifyFailure("EAP method EAP_MSCHAPV2 failed for peer 1.2.3.4") == FailureKind::Authentication);
++    // Real strongSwan 6.0 lines from the sealed end-to-end test.
++    VERIFY(ikev2::classifyFailure("EAP-MS-CHAPv2 failed with error ERROR_AUTHENTICATION_FAILURE: '(null)'\n"
++                                  "EAP_MSCHAPV2 method failed") == FailureKind::Authentication);
++    VERIFY(ikev2::classifyFailure("authentication of 'x.example.com' with RSA_EMSA_PKCS1_SHA2_256 successful\n"
++                                  "received AUTHENTICATION_FAILED notify error") == FailureKind::Authentication);
++    // Rejected before the server authenticated itself: not a credentials problem.
++    VERIFY(ikev2::classifyFailure("establishing CHILD_SA windscribe{1}\nreceived AUTHENTICATION_FAILED notify error") ==
++           FailureKind::Unknown);
+     VERIFY(ikev2::classifyFailure("no trusted RSA public key found for 'x.example.com'\nreceived AUTHENTICATION_FAILED notify error") ==
+            FailureKind::ServerCertificate);
+     VERIFY(ikev2::classifyFailure("giving up after 3 retransmits") == FailureKind::Unreachable);
+diff --git a/tools/linux-ikev2-tests/Dockerfile.builder-go125 b/tools/linux-ikev2-tests/Dockerfile.builder-go125
+new file mode 100644
+index 00000000..5b1e7943
+--- /dev/null
++++ b/tools/linux-ikev2-tests/Dockerfile.builder-go125
+@@ -0,0 +1,7 @@
++# Extends the upstream builder image (Desktop-App/Dockerfile, Ubuntu 22.04) with a Go toolchain new
++# enough for the amneziawg-go dependency at v2.25.8 (go.mod requires >= 1.25; upstream pins 1.22.5).
++FROM ws-builder
++RUN wget -q https://go.dev/dl/go1.25.14.linux-amd64.tar.gz \
++    && echo "a21ae5633a269bcd7e90cf767e48225633795e99d831742cbf3397064fee7712  go1.25.14.linux-amd64.tar.gz" | sha256sum -c - \
++    && rm -rf /usr/local/go && tar -C /usr/local -xzf go1.25.14.linux-amd64.tar.gz \
++    && rm go1.25.14.linux-amd64.tar.gz
+diff --git a/tools/linux-ikev2-tests/Dockerfile.host-like b/tools/linux-ikev2-tests/Dockerfile.host-like
+new file mode 100644
+index 00000000..15f47036
+--- /dev/null
++++ b/tools/linux-ikev2-tests/Dockerfile.host-like
+@@ -0,0 +1,5 @@
++# Sealed integration-test image matching the user's OS (Ubuntu 26.10) and its strongSwan packages.
++FROM ubuntu:26.10
++ENV DEBIAN_FRONTEND=noninteractive
++RUN apt-get update && apt-get install -y --no-install-recommends charon-systemd libcharon-extra-plugins libcharon-extauth-plugins \
++    iproute2 ca-certificates procps openssl iputils-ping && rm -rf /var/lib/apt/lists/*
+diff --git a/tools/linux-ikev2-tests/Dockerfile.jammy b/tools/linux-ikev2-tests/Dockerfile.jammy
+new file mode 100644
+index 00000000..32b09d17
+--- /dev/null
++++ b/tools/linux-ikev2-tests/Dockerfile.jammy
+@@ -0,0 +1,5 @@
++# Sealed integration-test image: oldest supported Ubuntu (22.04) with the plain charon binary.
++FROM ubuntu:22.04
++ENV DEBIAN_FRONTEND=noninteractive
++RUN apt-get update && apt-get install -y --no-install-recommends strongswan-charon charon-systemd libcharon-extra-plugins libcharon-extauth-plugins \
++    libstrongswan-extra-plugins libstrongswan-standard-plugins strongswan-swanctl iproute2 ca-certificates procps openssl iputils-ping && rm -rf /var/lib/apt/lists/*
+diff --git a/tools/linux-ikev2-tests/README.md b/tools/linux-ikev2-tests/README.md
+new file mode 100644
+index 00000000..39be0b08
+--- /dev/null
++++ b/tools/linux-ikev2-tests/README.md
+@@ -0,0 +1,22 @@
++# Linux IKEv2 tests (custom build)
++
++Everything here runs in Docker containers started with `--network none`, so no test can reach
++or change the host network. Paths assume the workspace is `~/windscribe-fork` mounted at `/w`
++(see `~/windscribe-fork/run-in-builder.sh`).
++
++| What | How |
++|---|---|
++| Unit tests (VICI codec, config, parsers) | `ikev2config.test`, built with `build_all --build-tests` or standalone with g++ |
++| Engine unit tests (protocol list, error mapping) | `ikev2connection.test`, `connectionattemptstrategy.test` |
++| All unit tests of a build, sealed | `run_unit_tests.sh <build dir>` in the builder image with `--network none` |
++| VICI client against a real charon | `vici_itest.cpp` in `Dockerfile.host-like` (strongSwan 6.0) / `Dockerfile.jammy` (5.9) |
++| Real helper `Ikev2Controller` end to end | `build_controller_itest.sh`, then `run_controller_itest.sh` in either image with `--cap-add NET_ADMIN --cap-add SYS_ADMIN` |
++
++The end-to-end test creates a test CA, a strongSwan responder in a second network namespace of the
++container, and checks: tunnel up with virtual IP and pushed DNS, routes, ping through the tunnel,
++traffic counters, the kill-switch output mark, wrong password -> auth error, untrusted server
++certificate -> certificate error, rejected identity -> not reported as a password error, and a
++clean teardown (no interface, routes, SAs or charon left behind).
++
++`Dockerfile.builder-go125` extends the upstream `Dockerfile` image: amneziawg-go at v2.25.8 needs
++Go >= 1.25 but upstream pins 1.22.5.
+diff --git a/tools/linux-ikev2-tests/build_controller_itest.sh b/tools/linux-ikev2-tests/build_controller_itest.sh
+new file mode 100755
+index 00000000..6b1edd4e
+--- /dev/null
++++ b/tools/linux-ikev2-tests/build_controller_itest.sh
+@@ -0,0 +1,16 @@
++#!/bin/bash
++# Builds controller_itest inside the builder container from the fork's real helper sources.
++set -e
++SRC=/w/Desktop-App/src
++V=/w/vcpkg/installed-ws-x64-linux/ws-x64-linux
++g++ -std=c++17 -O1 -g -Wall -Wno-deprecated-declarations -Wno-cpp -Wno-unused-function \
++  -DSPDLOG_COMPILED_LIB -DSPDLOG_FMT_EXTERNAL -DWS_LINUX_RUN_DIR='"/var/run/windscribe"' -DWS_LINUX_INSTALL_DIR='"/opt/windscribe"' \
++  -DWS_PRODUCT_NAME='"Windscribe"' -DWS_PRODUCT_NAME_LOWER='"windscribe"' \
++  -I$SRC/helper/linux -I$SRC/helper/common -I$SRC/client/client-common -I$V/include \
++  /w/itest/controller_itest.cpp \
++  $SRC/helper/linux/ikev2/ikev2_config.cpp $SRC/helper/linux/ikev2/ikev2_controller.cpp \
++  $SRC/helper/linux/ikev2/vici_client.cpp $SRC/helper/linux/ikev2/vici_message.cpp \
++  $SRC/helper/linux/utils.cpp $SRC/helper/common/io_posix.cpp $SRC/helper/common/spawn_posix.cpp \
++  $SRC/helper/common/validation_posix.cpp $SRC/client/client-common/types/ipaddress.cpp \
++  -L$V/lib -lspdlog -lfmt -lskyr-url -lpthread -o /w/testbin/controller_itest
++echo BUILT
+diff --git a/tools/linux-ikev2-tests/controller_itest.cpp b/tools/linux-ikev2-tests/controller_itest.cpp
+new file mode 100644
+index 00000000..46129023
+--- /dev/null
++++ b/tools/linux-ikev2-tests/controller_itest.cpp
+@@ -0,0 +1,94 @@
++// Sealed end-to-end test of the real helper Ikev2Controller. Runs only inside a `--network none`
++// container (see run_controller_itest.sh), against a local strongSwan responder in a private
++// network namespace of that container. Nothing here can reach the host network.
++//
++// usage: controller_itest <expect: ok|auth|cert> <remoteId> <serverIp> <user> <password>
++
++#include <chrono>
++#include <cstdio>
++#include <cstdlib>
++#include <string>
++#include <thread>
++#include <vector>
++#include <spdlog/spdlog.h>
++
++#include "ikev2/ikev2_controller.h"
++
++static int g_failures = 0;
++#define VERIFY(expr) do { if (!(expr)) { ++g_failures; fprintf(stderr, "FAILED line %d: %s\n", __LINE__, #expr); } \
++                          else { printf("ok: %s\n", #expr); } } while (0)
++
++static bool sh(const std::string &cmd)
++{
++    printf("$ %s\n", cmd.c_str());
++    fflush(stdout);
++    return system(cmd.c_str()) == 0;
++}
++
++int main(int argc, char **argv)
++{
++    if (argc != 6) {
++        fprintf(stderr, "usage: %s ok|auth|cert remoteId serverIp user password\n", argv[0]);
++        return 2;
++    }
++    const std::string expect = argv[1];
++    spdlog::set_level(spdlog::level::debug);
++
++    auto &ctl = Ikev2Controller::instance();
++    ctl.cleanupStale();
++
++    Ikev2ErrorCode err = kIkev2ErrorNone;
++    const bool started = ctl.start(argv[2], argv[3], argv[4], argv[5], err);
++    VERIFY(started);
++    VERIFY(err == kIkev2ErrorNone);
++
++    Ikev2ServiceState state = kIkev2StateNone;
++    std::string vip;
++    std::vector<std::string> dns;
++    unsigned long long in = 0, out = 0;
++    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(40);
++    do {
++        std::this_thread::sleep_for(std::chrono::milliseconds(250));
++        ctl.status(state, err, vip, dns, in, out);
++    } while (state == kIkev2StateConnecting && std::chrono::steady_clock::now() < deadline);
++    printf("final state=%d error=%d vip=%s dns=%zu\n", state, err, vip.c_str(), dns.size());
++
++    if (expect == "ok") {
++        VERIFY(state == kIkev2StateConnected);
++        VERIFY(vip.rfind("10.200.0.", 0) == 0);
++        VERIFY(dns.size() == 1 && dns.front() == "10.255.255.1");
++        VERIFY(sh("ip -4 addr show dev wsikev2 | grep -q " + vip));
++        VERIFY(ctl.configureNetwork(dns, std::string()));  // no DNS script in the test container
++        VERIFY(sh("ip -4 route show | grep -q '^0.0.0.0/1 dev wsikev2'"));
++        VERIFY(sh("ip -4 route show | grep -q '^128.0.0.0/1 dev wsikev2'"));
++        VERIFY(sh(std::string("ip -4 route show | grep -q '^") + argv[3] + " '"));
++        // Data path: 10.250.0.1 lives on the responder's loopback and is only reachable through the
++        // tunnel (0/1 -> wsikev2 -> ESP -> responder).
++        VERIFY(sh("ping -c 3 -W 2 10.250.0.1"));
++        VERIFY(sh("ip -s link show dev wsikev2"));
++        std::this_thread::sleep_for(std::chrono::milliseconds(1200));
++        ctl.status(state, err, vip, dns, in, out);
++        printf("counters in=%llu out=%llu\n", in, out);
++        VERIFY(state == kIkev2StateConnected && in > 0 && out > 0);
++        // The encrypted packets carry the kill-switch mark.
++        VERIFY(sh("ip xfrm state | grep -q 'output-mark 0xafc8'"));
++    } else if (expect == "auth") {
++        VERIFY(state == kIkev2StateError && err == kIkev2ErrorAuth);
++    } else if (expect == "cert") {
++        VERIFY(state == kIkev2StateError && err == kIkev2ErrorServerCert);
++    } else if (expect == "fail") {
++        // Rejected before any authentication took place: must not be reported as bad credentials.
++        VERIFY(state == kIkev2StateError && err != kIkev2ErrorAuth && err != kIkev2ErrorNone);
++    }
++
++    VERIFY(ctl.stop());
++    VERIFY(!sh("ip link show dev wsikev2 2>/dev/null"));
++    VERIFY(!sh("ip -4 route show | grep -q wsikev2"));
++    VERIFY(!sh(std::string("ip -4 route show | grep -q '^") + argv[3] + " '"));
++    // Only the responder's charon may remain.
++    VERIFY(sh("test \"$(pgrep -c charon)\" = 1 && test ! -e /run/charon.windscribe.vici && test ! -e /run/charon.windscribe.pid"));
++    VERIFY(sh("test -z \"$(ip xfrm state)\" && test -z \"$(ip xfrm policy | grep -v 'socket')\""));
++
++    printf(g_failures == 0 ? "CONTROLLER ITEST (%s) PASSED\n" : "CONTROLLER ITEST (%s) FAILED\n", expect.c_str());
++    return g_failures == 0 ? 0 : 1;
++}
+diff --git a/tools/linux-ikev2-tests/run_controller_itest.sh b/tools/linux-ikev2-tests/run_controller_itest.sh
+new file mode 100755
+index 00000000..7a12c6e6
+--- /dev/null
++++ b/tools/linux-ikev2-tests/run_controller_itest.sh
+@@ -0,0 +1,151 @@
++#!/bin/bash
++# Runs INSIDE a `docker run --network none --cap-add NET_ADMIN --cap-add SYS_ADMIN` container.
++# Builds a throwaway IKEv2 responder in a private network namespace of the container (test CA,
++# server certificate, EAP-MSCHAPv2 user, address pool + DNS attribute), then runs the real helper
++# Ikev2Controller against it. Nothing here is visible to, or can reach, the host network.
++set -euo pipefail
++
++CHARON=${CHARON:-/usr/sbin/charon-systemd}
++WORK=/tmp/itest
++mkdir -p $WORK && cd $WORK
++
++# --- PKI: test CA + server certificate for test-001.example.com -------------------------------------
++openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj "/CN=Windscribe Test Root CA" \
++    -keyout ca.key -out ca.pem -addext "basicConstraints=critical,CA:TRUE" -addext "keyUsage=critical,keyCertSign,cRLSign" 2>/dev/null
++openssl req -newkey rsa:2048 -nodes -subj "/CN=test-001.example.com" -keyout server.key -out server.csr 2>/dev/null
++cat > server.ext <<EOF
++subjectAltName=DNS:test-001.example.com
++extendedKeyUsage=serverAuth,1.3.6.1.5.5.7.3.17
++keyUsage=critical,digitalSignature,keyEncipherment
++EOF
++openssl x509 -req -in server.csr -CA ca.pem -CAkey ca.key -CAcreateserial -days 2 -extfile server.ext -out server.pem 2>/dev/null
++# A certificate from a CA the client does NOT trust, for the server-certificate failure case.
++openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj "/CN=untrusted.example.com" \
++    -addext "subjectAltName=DNS:untrusted.example.com" -keyout untrusted.key -out untrusted.pem 2>/dev/null
++# The client trusts the system bundle, as on a real machine: add the test root to it.
++cat ca.pem >> /etc/ssl/certs/ca-certificates.crt
++
++# --- network: client (this namespace) <-> responder namespace "srv" ----------------------------------
++# A second network namespace for the responder, held open by a sleeping process (no /run/netns
++# mounts needed, so this works under Docker's default AppArmor profile).
++unshare --net sleep infinity &
++SRV_PID=$!
++sleep 0.3
++srv() { nsenter -t $SRV_PID -n "$@"; }
++ip link add c0 type veth peer name s0
++ip link set s0 netns $SRV_PID
++ip addr add 10.99.0.2/24 dev c0 && ip link set c0 up && ip link set lo up
++srv ip addr add 10.99.0.1/24 dev s0
++srv ip link set s0 up
++srv ip link set lo up
++srv ip addr add 10.250.0.1/32 dev lo   # only reachable through the tunnel
++
++# --- responder charon ------------------------------------------------------------------------------
++mkdir -p srv/x509 srv/private
++cp server.pem untrusted.pem srv/x509/ && cp server.key untrusted.key srv/private/
++cat > srv/strongswan.conf <<EOF
++charon {
++    load = random nonce openssl pem pkcs1 pkcs8 x509 revocation constraints pubkey kernel-netlink socket-default vici eap-identity eap-mschapv2 attr
++    plugins {
++        vici {
++            socket = unix://$WORK/srv/vici
++        }
++    }
++    filelog {
++        srv {
++            path = $WORK/srv/charon.log
++            default = 1
++            ike = 2
++        }
++    }
++}
++charon-systemd {
++    journal {
++        default = -1
++    }
++}
++EOF
++cat > srv/swanctl.conf <<EOF
++connections {
++    srv {
++        local_addrs = 10.99.0.1
++        pools = p
++        proposals = aes256gcm16-prfsha384-ecp384
++        send_certreq = no
++        local {
++            auth = pubkey
++            certs = server.pem
++            id = test-001.example.com
++        }
++        remote {
++            auth = eap-mschapv2
++            eap_id = %any
++        }
++        children {
++            net {
++                local_ts = 0.0.0.0/0
++                esp_proposals = aes256gcm16-ecp384
++            }
++        }
++    }
++    srv2 {
++        local_addrs = 10.99.0.1
++        pools = p
++        proposals = aes256gcm16-prfsha384-ecp384
++        send_certreq = no
++        local {
++            auth = pubkey
++            certs = untrusted.pem
++            id = untrusted.example.com
++        }
++        remote {
++            auth = eap-mschapv2
++            eap_id = %any
++        }
++        children {
++            net {
++                local_ts = 0.0.0.0/0
++                esp_proposals = aes256gcm16-ecp384
++            }
++        }
++    }
++}
++pools {
++    p {
++        addrs = 10.200.0.0/24
++        dns = 10.255.255.1
++    }
++}
++secrets {
++    eap-u {
++        id = testuser
++        secret = testpass
++    }
++}
++EOF
++# The responder always runs charon-systemd (no pid file). CLIENT_CHARON selects what the helper under
++# test may find: with /usr/lib/ipsec/charon, charon-systemd is hidden from it after the responder starts.
++srv env STRONGSWAN_CONF=$WORK/srv/strongswan.conf /usr/sbin/charon-systemd &
++for i in $(seq 50); do [ -S $WORK/srv/vici ] && break; sleep 0.1; done
++SWANCTL_DIR=$WORK/srv srv swanctl --load-all --file $WORK/srv/swanctl.conf --uri unix://$WORK/srv/vici
++
++if [ "$CHARON" != /usr/sbin/charon-systemd ]; then
++    chmod a-x /usr/sbin/charon-systemd
++fi
++
++rc=0
++run() {
++    local name=$1; shift
++    /t/controller_itest "$@" || rc=1
++    cp /run/charon.windscribe.log $WORK/client-$name.log 2>/dev/null || true
++}
++run ok     ok   test-001.example.com      10.99.0.1 testuser testpass
++run auth   auth test-001.example.com      10.99.0.1 testuser wrongpass
++run cert   cert untrusted.example.com     10.99.0.1 testuser testpass
++run idr    fail wrong-name.example.com    10.99.0.1 testuser testpass
++
++for f in ok auth cert idr; do
++    echo "---- client charon log: $f ----"; grep -v "loaded certificate" $WORK/client-$f.log || true
++done
++echo "---- responder log ----"; cat $WORK/srv/charon.log
++exit $rc
+diff --git a/tools/linux-ikev2-tests/run_unit_tests.sh b/tools/linux-ikev2-tests/run_unit_tests.sh
+new file mode 100755
+index 00000000..e3cddd17
+--- /dev/null
++++ b/tools/linux-ikev2-tests/run_unit_tests.sh
+@@ -0,0 +1,15 @@
++#!/bin/bash
++# Runs every unit test binary of a build, inside a --network none container.
++cd "$1" || exit 2
++pass=0; fail=0; failed=()
++for t in *.test; do
++    if QT_QPA_PLATFORM=offscreen timeout 300 ./$t > /tmp/$t.log 2>&1; then
++        pass=$((pass+1))
++    else
++        fail=$((fail+1)); failed+=("$t")
++        echo "=== $t FAILED ==="; tail -25 /tmp/$t.log
++    fi
++done
++echo "unit tests: $pass passed, $fail failed ${failed[*]}"
++grep -h "Totals\|all tests passed" /tmp/ikev2*.log
++[ $fail -eq 0 ]
+diff --git a/tools/linux-ikev2-tests/vici_itest.cpp b/tools/linux-ikev2-tests/vici_itest.cpp
+new file mode 100644
+index 00000000..55bf98fc
+--- /dev/null
++++ b/tools/linux-ikev2-tests/vici_itest.cpp
+@@ -0,0 +1,168 @@
++// Sealed integration test: runs a private charon exactly as the helper does (generated strongswan.conf,
++// STRONGSWAN_CONF env, /run/charon.windscribe.* paths) and drives it with our own VICI client.
++// Meant to run inside `docker run --network none` so nothing can leave the container: the IKE
++// initiation targets 192.0.2.10 (TEST-NET-1) in a namespace without any route.
++
++#include <chrono>
++#include <csignal>
++#include <cstdio>
++#include <cstdlib>
++#include <fstream>
++#include <sstream>
++#include <string>
++#include <sys/stat.h>
++#include <sys/wait.h>
++#include <thread>
++#include <unistd.h>
++
++#include "ikev2_config.h"
++#include "vici_client.h"
++
++static int g_failures = 0;
++#define VERIFY(expr) do { if (!(expr)) { ++g_failures; fprintf(stderr, "FAILED line %d: %s\n", __LINE__, #expr); } \
++                          else { printf("ok: %s\n", #expr); } } while (0)
++
++static bool writeFile(const std::string &path, const std::string &content)
++{
++    std::ofstream f(path, std::ios::trunc);
++    f << content;
++    return static_cast<bool>(f);
++}
++
++static std::string readFile(const std::string &path)
++{
++    std::ifstream f(path);
++    std::stringstream ss;
++    ss << f.rdbuf();
++    return ss.str();
++}
++
++int main(int argc, char **argv)
++{
++    const std::string charon = argc > 1 ? argv[1] : "/usr/sbin/charon-systemd";
++    const auto paths = ikev2::makeDaemonPaths();
++    VERIFY(writeFile(paths.confFile, ikev2::buildStrongswanConf(paths)));
++    VERIFY(writeFile(paths.resolvFile, ""));
++
++    // XFRM interface, as the helper creates it.
++    const std::string ifId = std::to_string(ikev2::kIfId);
++    VERIFY(system(("ip link add wsikev2 type xfrm if_id " + ifId).c_str()) == 0);
++    VERIFY(system("ip link set dev wsikev2 mtu 1400 up") == 0);
++
++    const pid_t pid = fork();
++    if (pid == 0) {
++        setenv("STRONGSWAN_CONF", paths.confFile.c_str(), 1);
++        execl(charon.c_str(), charon.c_str(), static_cast<char *>(nullptr));
++        _exit(127);
++    }
++
++    vici::Client client;
++    bool connected = false;
++    for (int i = 0; i < 100 && !connected; ++i) {
++        connected = client.connect(paths.viciSocket, 500);
++        if (!connected) {
++            std::this_thread::sleep_for(std::chrono::milliseconds(100));
++        }
++    }
++    VERIFY(connected);
++    if (!connected) {
++        fprintf(stderr, "%s\n", readFile(paths.logFile).c_str());
++        kill(pid, SIGKILL);
++        return 1;
++    }
++
++    vici::Section resp;
++    VERIFY(client.request("version", vici::Section(), resp, 3000));
++    if (const std::string *v = resp.get("version")) {
++        printf("charon version: %s\n", v->c_str());
++    }
++
++    // Loaded plugins must include everything the connection needs.
++    std::vector<vici::Section> events;
++    VERIFY(client.request("get-algorithms", vici::Section(), resp, 3000));
++    std::string algos;
++    for (const auto &e : resp.elements()) {
++        if (e.kind == vici::Element::Kind::Section) {
++            for (const auto &kv : e.sub.front().elements()) {
++                algos += e.name + ":" + kv.name + "(" + kv.value + ") ";
++            }
++        }
++    }
++    printf("algorithms: %s\n", algos.c_str());
++    VERIFY(algos.find("HASH_MD4") != std::string::npos);           // MSCHAPv2 needs MD4
++    VERIFY(algos.find("AES_GCM_16") != std::string::npos);
++    VERIFY(algos.find("ECP_384") != std::string::npos);
++    VERIFY(algos.find("PRF_HMAC_SHA2_384") != std::string::npos);
++
++    // CA bundle, exactly as the helper loads it.
++    std::string bundle;
++    for (const auto &p : ikev2::caBundleCandidates()) {
++        bundle = readFile(p);
++        if (!bundle.empty()) {
++            break;
++        }
++    }
++    const auto certs = ikev2::splitPemCertificates(bundle);
++    std::size_t loaded = 0;
++    for (const auto &cert : certs) {
++        if (client.request("load-cert", ikev2::buildLoadCaCertMessage(cert), resp, 3000) && vici::Client::isSuccess(resp)) {
++            ++loaded;
++        }
++    }
++    printf("CA certificates loaded: %zu of %zu\n", loaded, certs.size());
++    VERIFY(certs.size() > 50 && loaded == certs.size());
++
++    std::string err;
++    VERIFY(client.request("load-shared", ikev2::buildLoadSharedMessage("testuser", "testpass"), resp, 3000) &&
++           vici::Client::isSuccess(resp, &err));
++    ikev2::ConnParams params;
++    params.remoteId = "test-001.example.com";
++    params.serverIp = "192.0.2.10";
++    params.username = "testuser";
++    const bool loadOk = client.request("load-conn", ikev2::buildLoadConnMessage(params), resp, 3000) &&
++                        vici::Client::isSuccess(resp, &err);
++    if (!loadOk) {
++        fprintf(stderr, "load-conn: %s\n", err.c_str());
++    }
++    VERIFY(loadOk);
++
++    // The loaded connection as charon sees it.
++    vici::Section listArgs;
++    VERIFY(client.streamedRequest("list-conns", "list-conn", listArgs, events, resp, 3000));
++    VERIFY(events.size() == 1 && events.front().section("windscribe") != nullptr);
++
++    VERIFY(client.request("initiate", ikev2::buildInitiateMessage(), resp, 3000) && vici::Client::isSuccess(resp, &err));
++
++    // Poll like the helper; the attempt must end with no SA (no route in this namespace).
++    bool sawConnecting = false;
++    bool gone = false;
++    for (int i = 0; i < 120 && !gone; ++i) {
++        VERIFY(client.streamedRequest("list-sas", "list-sa", ikev2::buildListSasMessage(), events, resp, 3000));
++        const auto info = ikev2::parseListSaEvents(events);
++        sawConnecting = sawConnecting || info.state == ikev2::SaState::Connecting;
++        gone = (i > 2 && info.state == ikev2::SaState::None);
++        std::this_thread::sleep_for(std::chrono::milliseconds(250));
++    }
++    printf("saw CONNECTING: %d, SA gone: %d\n", sawConnecting, gone);
++    VERIFY(gone);
++    const std::string log = readFile(paths.logFile);
++    printf("classified failure: %d (0=unknown 1=auth 2=cert 3=unreachable)\n", static_cast<int>(ikev2::classifyFailure(log)));
++
++    VERIFY(client.request("terminate", ikev2::buildTerminateMessage(), resp, 3000));
++    client.close();
++
++    kill(pid, SIGTERM);
++    int status = 0;
++    for (int i = 0; i < 50; ++i) {
++        if (waitpid(pid, &status, WNOHANG) == pid) {
++            break;
++        }
++        std::this_thread::sleep_for(std::chrono::milliseconds(100));
++    }
++    VERIFY(kill(pid, 0) != 0);
++    VERIFY(system("ip link delete wsikev2") == 0);
++
++    printf("---- charon log ----\n%s\n", log.c_str());
++    printf(g_failures == 0 ? "VICI ITEST PASSED\n" : "VICI ITEST FAILED (%d)\n", g_failures);
++    return g_failures == 0 ? 0 : 1;
++}

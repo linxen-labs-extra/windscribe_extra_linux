@@ -1,0 +1,103 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "Windscribe Fork (local)" <fork@localhost>
+Date: Fri, 27 Nov 2026 17:59:56 -0500
+Subject: [PATCH 6/7] Linux custom build: point updates at the IKEv2 releases
+ page
+
+The in-app updater downloads and installs the official package, which
+would silently replace this build and remove IKEv2. On Linux it now
+stops with a new UPDATE_VERSION_ERROR_CUSTOM_BUILD, and the GUI and CLI
+say: "This is a custom IKEv2 build. Get updates from
+https://github.com/linxen-acc/windscribe_extra_linux/releases instead of
+installing the official update (that would remove IKEv2)." The "update
+available" notice itself still shows, so new releases remain visible.
+
+Package version 2.25.8-ikev2.5.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ cmake/packaging_linux.cmake            | 2 +-
+ src/client/client-common/types/enums.h | 5 ++++-
+ src/client/engine/engine/engine.cpp    | 7 +++++++
+ src/client/frontend/gui/mainwindow.cpp | 5 ++++-
+ src/windscribe-cli/strings.cpp         | 4 +++-
+ 5 files changed, 19 insertions(+), 4 deletions(-)
+
+diff --git a/cmake/packaging_linux.cmake b/cmake/packaging_linux.cmake
+index d5f30133..d75f4bc8 100644
+--- a/cmake/packaging_linux.cmake
++++ b/cmake/packaging_linux.cmake
+@@ -87,7 +87,7 @@ endif()
+ # DEB Packaging
+ # Custom IKEv2 build: Debian revision appended to the package version so it is distinguishable from
+ # (and sorts above) the official package of the same app version. Bump on every custom release.
+-set(WS_DEB_VERSION_SUFFIX "-ikev2.4")
++set(WS_DEB_VERSION_SUFFIX "-ikev2.5")
+ if(BUILD_DEB)
+     set(DEB_PACKAGE_DIR "${CMAKE_BINARY_DIR}/debian_package")
+     ws_resolve_output_name("${WS_LINUX_OUTPUT_NAME}" DEB_PACKAGE_NAME)
+diff --git a/src/client/client-common/types/enums.h b/src/client/client-common/types/enums.h
+index 1a38851d..6ba1fb8b 100644
+--- a/src/client/client-common/types/enums.h
++++ b/src/client/client-common/types/enums.h
+@@ -247,7 +247,10 @@ enum UPDATE_VERSION_ERROR
+     UPDATE_VERSION_ERROR_OTHER_FAIL = 3,
+     UPDATE_VERSION_ERROR_START_INSTALLER_FAIL = 8,
+     UPDATE_VERSION_ERROR_CANCELLED = 9,
+-    UPDATE_VERSION_ERROR_ELEVATION_DECLINED = 10
++    UPDATE_VERSION_ERROR_ELEVATION_DECLINED = 10,
++    // Linux custom IKEv2 build: the in-app updater would install the official package and remove
++    // IKEv2; updates come from https://github.com/linxen-acc/windscribe_extra_linux/releases instead.
++    UPDATE_VERSION_ERROR_CUSTOM_BUILD = 11
+ };
+ 
+ enum APP_SKIN
+diff --git a/src/client/engine/engine/engine.cpp b/src/client/engine/engine/engine.cpp
+index 37a1afa9..f5a0668f 100644
+--- a/src/client/engine/engine/engine.cpp
++++ b/src/client/engine/engine/engine.cpp
+@@ -2004,6 +2004,13 @@ void Engine::updateVersionImpl(qint64 windowHandle)
+ {
+     guiWindowHandle_ = windowHandle;
+ 
++#if defined(Q_OS_LINUX)
++    // Custom IKEv2 build: installing the official package from here would silently drop IKEv2.
++    qCInfo(LOG_BASIC) << "In-app update disabled in the custom IKEv2 build; updates come from the IKEv2 releases page";
++    emit updateVersionChanged(0, UPDATE_VERSION_STATE_DONE, UPDATE_VERSION_ERROR_CUSTOM_BUILD);
++    return;
++#endif
++
+     if (installerUrl_ != "")
+     {
+         QMap<QString, QString> downloads;
+diff --git a/src/client/frontend/gui/mainwindow.cpp b/src/client/frontend/gui/mainwindow.cpp
+index 1ad34370..e2e7fb90 100644
+--- a/src/client/frontend/gui/mainwindow.cpp
++++ b/src/client/frontend/gui/mainwindow.cpp
+@@ -2915,7 +2915,10 @@ void MainWindow::onBackendUpdateVersionChanged(uint progressPercent, UPDATE_VERS
+             } else {
+                 QString titleText = tr("Auto-Update Failed");
+                 QString descText;
+-                if (error == UPDATE_VERSION_ERROR_DL_FAIL) {
++                if (error == UPDATE_VERSION_ERROR_CUSTOM_BUILD) {
++                    titleText = "Custom IKEv2 build";
++                    descText = "This is a custom IKEv2 build. Get updates from https://github.com/linxen-acc/windscribe_extra_linux/releases instead of installing the official update (that would remove IKEv2).";
++                } else if (error == UPDATE_VERSION_ERROR_DL_FAIL) {
+                     descText = tr("Could not download update.  Please try again or use a different network.");
+                     if (backend_->isDisconnected()) {
+                         descText += tr("  If you are on a restrictive network, please connect the VPN before trying the download again.");
+diff --git a/src/windscribe-cli/strings.cpp b/src/windscribe-cli/strings.cpp
+index 710760ac..fa60351c 100644
+--- a/src/windscribe-cli/strings.cpp
++++ b/src/windscribe-cli/strings.cpp
+@@ -173,7 +173,9 @@ QString dataString(qint64 data)
+ 
+ QString updateErrorString(UPDATE_VERSION_ERROR error)
+ {
+-    if (error == UPDATE_VERSION_ERROR_DL_FAIL) {
++    if (error == UPDATE_VERSION_ERROR_CUSTOM_BUILD) {
++        return QString("This is a custom IKEv2 build. Get updates from https://github.com/linxen-acc/windscribe_extra_linux/releases instead of installing the official update (that would remove IKEv2).");
++    } else if (error == UPDATE_VERSION_ERROR_DL_FAIL) {
+         return QString("Update error: download failed. Please try again or try a different network.");
+     } else if (error == UPDATE_VERSION_ERROR_CANCELLED || error == UPDATE_VERSION_ERROR_ELEVATION_DECLINED) {
+         return QString("Update cancelled.");

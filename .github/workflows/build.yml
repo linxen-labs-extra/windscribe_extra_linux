@@ -1,0 +1,246 @@
+name: Build Windscribe with IKEv2
+
+# Once a day: look for a new official Windscribe release, put the IKEv2 patches on top of it,
+# build the .deb, run the unit tests and the sealed leak tests, and publish it as a release of
+# this repository. Nothing is published unless every step passes.
+
+on:
+  schedule:
+    - cron: "23 4 * * *"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Windscribe version tag to build, e.g. v2.25.8 (empty = newest official release)"
+        required: false
+        default: ""
+      force:
+        description: "Build again even if this version was already built or already failed"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+  issues: write
+
+concurrency:
+  group: build-ikev2
+  cancel-in-progress: false
+
+env:
+  UPSTREAM: https://github.com/Windscribe/Desktop-App.git
+
+jobs:
+  check:
+    name: Check for a new Windscribe version
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    outputs:
+      tag: ${{ steps.pick.outputs.tag }}
+      release: ${{ steps.pick.outputs.release }}
+      source: ${{ steps.pick.outputs.source }}
+      build: ${{ steps.decide.outputs.build }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Pick the version to build
+        id: pick
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          tag="${INPUT_TAG:-}"
+          source="chosen by hand"
+          if [ -z "$tag" ]; then
+            if tag=$(gh api repos/Windscribe/Desktop-App/releases/latest --jq .tag_name 2>/dev/null) && [ -n "$tag" ]; then
+              source="newest official Windscribe release"
+            else
+              # Upstream publishes no GitHub release: fall back to the highest plain version tag.
+              tag=$(git ls-remote --tags --refs "$UPSTREAM" | awk '{print $2}' | sed 's#refs/tags/##' \
+                    | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -1)
+              source="newest version tag in the Windscribe repository"
+            fi
+          fi
+          if ! [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Unexpected Windscribe tag '$tag'"; exit 1
+          fi
+          # The release name changes when either the Windscribe version or our patches change.
+          phash=$(cat patches/*.patch docker/* scripts/ci-build.sh | sha256sum | cut -c1-8)
+          release="ikev2-${tag#v}-p${phash}"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "release=$release" >> "$GITHUB_OUTPUT"
+          echo "source=$source" >> "$GITHUB_OUTPUT"
+          echo "Windscribe $tag ($source) -> release $release"
+
+      - name: Skip if already built or already failed
+        id: seen
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE: ${{ steps.pick.outputs.release }}
+          FORCE: ${{ inputs.force }}
+        run: |
+          set -euo pipefail
+          seen=false
+          if [ "${FORCE:-false}" != "true" ]; then
+            if gh release view "$RELEASE" >/dev/null 2>&1; then
+              echo "Release $RELEASE already exists, nothing to do."; seen=true
+            elif [ -n "$(gh issue list --state open --label build-failure --search "$RELEASE in:title" --json number --jq '.[].number' 2>/dev/null)" ]; then
+              echo "A build of $RELEASE already failed and is waiting for a fix, not retrying."; seen=true
+            fi
+          fi
+          echo "seen=$seen" >> "$GITHUB_OUTPUT"
+
+      - name: Check the IKEv2 patches still fit this version
+        id: patches
+        if: steps.seen.outputs.seen != 'true'
+        env:
+          TAG: ${{ steps.pick.outputs.tag }}
+        run: |
+          set -uo pipefail
+          git clone --quiet --filter=blob:none --no-checkout "$UPSTREAM" up
+          git -C up checkout --quiet -b ikev2 "$TAG"
+          if git -C up -c user.name=ci -c user.email=ci@localhost am -3 --quiet "$PWD"/patches/*.patch > am.log 2>&1; then
+            echo "ok=true" >> "$GITHUB_OUTPUT"; echo "All patches apply to $TAG."
+          else
+            echo "ok=false" >> "$GITHUB_OUTPUT"
+            { echo "Patch that failed: $(git -C up am --show-current-patch=raw 2>/dev/null | sed -n 's/^Subject: //p' | head -1)";
+              echo "Files in conflict:"; git -C up diff --name-only --diff-filter=U | sed 's/^/  /';
+              echo; tail -20 am.log; } > conflict.txt
+            cat conflict.txt
+          fi
+
+      - name: Report a patch conflict
+        if: steps.patches.outputs.ok == 'false'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.pick.outputs.tag }}
+          RELEASE: ${{ steps.pick.outputs.release }}
+        run: |
+          set -euo pipefail
+          gh label create build-failure --color B60205 --description "An automatic build failed" --force
+          {
+            echo "Windscribe **$TAG** is out, but the IKEv2 changes no longer fit it, so nothing was built."
+            echo "Your installed version keeps working. Send this issue's link to Claude and it will update the patches."
+            echo
+            echo '```'; cat conflict.txt; echo '```'
+            echo
+            echo "Run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+          } > body.md
+          gh issue create --title "Build failed: $RELEASE (patches don't fit $TAG)" --label build-failure \
+            --assignee "${{ github.repository_owner }}" --body-file body.md
+          exit 1
+
+      - name: Decide
+        id: decide
+        if: always()
+        run: |
+          if [ "${{ steps.seen.outputs.seen }}" != "true" ] && [ "${{ steps.patches.outputs.ok }}" = "true" ]; then
+            echo "build=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "build=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  build:
+    name: Build and test
+    needs: check
+    if: needs.check.outputs.build == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 340
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Free disk space (the build needs about 25 GB)
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL \
+                      /usr/local/share/boost /usr/share/swift /usr/local/.ghcup || true
+          sudo docker image prune -af > /dev/null || true
+          df -h /
+
+      - name: Load kernel modules used by the sealed leak tests
+        run: sudo modprobe -a xfrm_interface xfrm_user esp4 veth nf_tables || true
+
+      - name: Restore the library build cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            work/.dockerhome/.cache/vcpkg
+            work/vcpkg/downloads
+          key: vcpkg-${{ needs.check.outputs.tag }}-${{ github.run_id }}
+          restore-keys: |
+            vcpkg-${{ needs.check.outputs.tag }}-
+            vcpkg-
+
+      - name: Build the .deb and run all tests
+        run: |
+          set -o pipefail
+          WORKSPACE="$GITHUB_WORKSPACE/work" ./scripts/ci-build.sh "${{ needs.check.outputs.tag }}" 2>&1 | tee summary.txt
+
+      - name: Keep the logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: logs-${{ needs.check.outputs.release }}
+          path: |
+            work/logs/
+            summary.txt
+          retention-days: 30
+          if-no-files-found: ignore
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.check.outputs.tag }}
+          RELEASE: ${{ needs.check.outputs.release }}
+          SOURCE: ${{ needs.check.outputs.source }}
+        run: |
+          set -euo pipefail
+          deb=$(ls work/out/windscribe_*_amd64.deb | head -1)
+          name=$(basename "$deb")
+          ver=$(dpkg-deb -f "$deb" Version)
+          {
+            echo "Windscribe **$ver** with IKEv2, built from Windscribe $TAG ($SOURCE)."
+            echo
+            echo "**Install:** download \`$name\` below, then run:"
+            echo '```'
+            echo "sudo dpkg -i ~/Downloads/$name"
+            echo '```'
+            echo "If the app offers to install an official update, say no: it would remove IKEv2."
+            echo
+            echo "**Tests (all run sealed off from any network):**"
+            grep -E 'unit tests:|scenarios passed' summary.txt | sed 's/^/- /' || true
+            echo
+            echo "**SHA-256:**"
+            echo '```'; cat work/out/SHA256SUMS; echo '```'
+          } > notes.md
+          if gh release view "$RELEASE" > /dev/null 2>&1; then
+            gh release upload "$RELEASE" "$deb" work/out/SHA256SUMS --clobber
+            gh release edit "$RELEASE" --notes-file notes.md --latest
+          else
+            gh release create "$RELEASE" "$deb" work/out/SHA256SUMS --title "Windscribe $ver (IKEv2)" \
+              --notes-file notes.md --latest --target "${{ github.sha }}"
+          fi
+          # A successful build closes any open failure report for the same build.
+          for n in $(gh issue list --state open --label build-failure --search "$RELEASE in:title" --json number --jq '.[].number'); do
+            gh issue close "$n" --comment "Fixed: $RELEASE built and passed all tests."
+          done
+
+      - name: Report a failed build
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.check.outputs.tag }}
+          RELEASE: ${{ needs.check.outputs.release }}
+        run: |
+          gh label create build-failure --color B60205 --description "An automatic build failed" --force || true
+          {
+            echo "The automatic build of Windscribe **$TAG** with IKEv2 failed, so nothing was published."
+            echo "Your installed version keeps working. Send this issue's link to Claude and it will fix it."
+            echo
+            echo '```'; tail -40 summary.txt 2>/dev/null; echo '```'
+            echo
+            echo "Run and full logs: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+          } > body.md
+          if [ -z "$(gh issue list --state open --label build-failure --search "$RELEASE in:title" --json number --jq '.[].number' 2>/dev/null)" ]; then
+            gh issue create --title "Build failed: $RELEASE" --label build-failure \
+              --assignee "${{ github.repository_owner }}" --body-file body.md
+          fi

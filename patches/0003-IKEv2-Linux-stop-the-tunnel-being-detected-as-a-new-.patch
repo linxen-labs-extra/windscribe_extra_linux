@@ -1,0 +1,242 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "Windscribe Fork (local)" <fork@localhost>
+Date: Fri, 27 Nov 2026 17:02:42 -0500
+Subject: [PATCH 3/7] IKEv2 (Linux): stop the tunnel being detected as a new
+ network
+
+After IKEv2 connected, its 0/1 and 128/1 routes on the wsikev2 interface
+won the default-route lookup in network detection (only tun*/utun* were
+skipped). The engine then saw "network changed to wsikev2", applied that
+network's connection settings (dropping the one-time IKEv2 choice) and
+reconnected with the previous protocol.
+
+- NetworkUtils_linux::isVpnInterfaceName() covers tun*, utun* and wsikev2;
+  used by the IPv4/IPv6 default-route filters and the resolvectl
+  exemption list.
+- selectDefaultRoute() split out of getDefaultRoute() with a regression
+  test reproducing the misdetection.
+- .deb version gets a "-ikev2.2" revision.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ cmake/packaging_linux.cmake                   |  5 ++-
+ .../tests/networkutilslinux.test.cpp          | 37 +++++++++++++++++++
+ .../tests/networkutilslinux.test.h            |  2 +
+ .../utils/dns_utils/dnsutils_linux.cpp        |  6 +--
+ .../network_utils/network_utils_linux.cpp     | 35 +++++++++++++-----
+ .../utils/network_utils/network_utils_linux.h | 13 +++++++
+ .../ikev2/ikev2connection_linux.cpp           |  6 +--
+ 7 files changed, 87 insertions(+), 17 deletions(-)
+
+diff --git a/cmake/packaging_linux.cmake b/cmake/packaging_linux.cmake
+index b62fb901..8b11d5b0 100644
+--- a/cmake/packaging_linux.cmake
++++ b/cmake/packaging_linux.cmake
+@@ -85,6 +85,9 @@ else()
+ endif()
+ 
+ # DEB Packaging
++# Custom IKEv2 build: Debian revision appended to the package version so it is distinguishable from
++# (and sorts above) the official package of the same app version. Bump on every custom release.
++set(WS_DEB_VERSION_SUFFIX "-ikev2.2" CACHE STRING "Suffix appended to the .deb package version")
+ if(BUILD_DEB)
+     set(DEB_PACKAGE_DIR "${CMAKE_BINARY_DIR}/debian_package")
+     ws_resolve_output_name("${WS_LINUX_OUTPUT_NAME}" DEB_PACKAGE_NAME)
+@@ -113,7 +116,7 @@ if(BUILD_DEB)
+ 
+     # Update version and architecture in control file
+     add_custom_command(TARGET package-deb PRE_BUILD
+-        COMMAND sed -i "s/Version: .*/Version: ${PROJECT_VERSION}/"
++        COMMAND sed -i "s/Version: .*/Version: ${PROJECT_VERSION}${WS_DEB_VERSION_SUFFIX}/"
+                 "${DEB_PACKAGE_DIR}/${DEB_PACKAGE_NAME}/DEBIAN/control"
+         COMMAND sed -i "s/Architecture: .*/Architecture: ${PACKAGE_ARCH}/"
+                 "${DEB_PACKAGE_DIR}/${DEB_PACKAGE_NAME}/DEBIAN/control"
+diff --git a/src/client/client-common/tests/networkutilslinux.test.cpp b/src/client/client-common/tests/networkutilslinux.test.cpp
+index 308809bf..afae5b45 100644
+--- a/src/client/client-common/tests/networkutilslinux.test.cpp
++++ b/src/client/client-common/tests/networkutilslinux.test.cpp
+@@ -87,4 +87,41 @@ void TestNetworkUtilsLinux::testIsIpv6EnabledWhenSysctlsUnreadable()
+     QVERIFY(NetworkUtils_linux::isIpv6Enabled(proc.path()));
+ }
+ 
++void TestNetworkUtilsLinux::testIsVpnInterfaceName()
++{
++    QVERIFY(NetworkUtils_linux::isVpnInterfaceName("tun0"));
++    QVERIFY(NetworkUtils_linux::isVpnInterfaceName("utun420"));
++    QVERIFY(NetworkUtils_linux::isVpnInterfaceName("wsikev2"));
++    QVERIFY(!NetworkUtils_linux::isVpnInterfaceName("wlp2s0"));
++    QVERIFY(!NetworkUtils_linux::isVpnInterfaceName("enp3s0"));
++    QVERIFY(!NetworkUtils_linux::isVpnInterfaceName("wsikev2x"));
++}
++
++// Regression: once IKEv2 was up, its 0/1 + 128/1 routes on wsikev2 (metric 0) won the default-route
++// lookup, the engine saw "network changed to wsikev2", re-applied that network's connection settings
++// and reconnected with the previous protocol. The physical network must stay selected.
++void TestNetworkUtilsLinux::testDefaultRouteIgnoresIkev2Tunnel()
++{
++    auto entry = [](const char *iface, const char *dest, const char *gw, int metric) {
++        NetworkUtils_linux::RoutingTableEntry e;
++        e.interface = iface;
++        e.destination = dest;
++        e.gateway = gw;
++        e.metric = metric;
++        return e;
++    };
++    const QList<NetworkUtils_linux::RoutingTableEntry> entries = {
++        entry("wlp2s0", "0.0.0.0", "192.168.1.1", 600),
++        entry("wsikev2", "0.0.0.0", "0.0.0.0", 0),      // 0.0.0.0/1
++        entry("wsikev2", "128.0.0.0", "0.0.0.0", 0),    // 128.0.0.0/1
++        entry("wlp2s0", "203.0.113.10", "192.168.1.1", 0),
++    };
++    QCOMPARE(NetworkUtils_linux::selectDefaultRoute(entries, true), 0);
++    // Without the filter the tunnel would win, which is exactly what must not reach network detection.
++    QCOMPARE(NetworkUtils_linux::selectDefaultRoute(entries, false), 1);
++
++    const QList<NetworkUtils_linux::RoutingTableEntry> onlyTunnel = {entry("wsikev2", "0.0.0.0", "0.0.0.0", 0)};
++    QCOMPARE(NetworkUtils_linux::selectDefaultRoute(onlyTunnel, true), -1);
++}
++
+ QTEST_MAIN(TestNetworkUtilsLinux)
+diff --git a/src/client/client-common/tests/networkutilslinux.test.h b/src/client/client-common/tests/networkutilslinux.test.h
+index 58808e58..1a99345e 100644
+--- a/src/client/client-common/tests/networkutilslinux.test.h
++++ b/src/client/client-common/tests/networkutilslinux.test.h
+@@ -13,4 +13,6 @@ private slots:
+     void testIsIpv6EnabledWhenDisabledForDefault();
+     void testIsIpv6EnabledWhenEnabled();
+     void testIsIpv6EnabledWhenSysctlsUnreadable();
++    void testIsVpnInterfaceName();
++    void testDefaultRouteIgnoresIkev2Tunnel();
+ };
+diff --git a/src/client/client-common/utils/dns_utils/dnsutils_linux.cpp b/src/client/client-common/utils/dns_utils/dnsutils_linux.cpp
+index 6270272a..50d9fdd2 100644
+--- a/src/client/client-common/utils/dns_utils/dnsutils_linux.cpp
++++ b/src/client/client-common/utils/dns_utils/dnsutils_linux.cpp
+@@ -136,10 +136,10 @@ static void getOSDefaultDnsServers_Resolvectl(const QString &excludeInterface,
+     }
+ 
+     // Parsing is shared with the helper's leak-protection snapshot so a fix lands on both sides at once;
+-    // only policy differs. The extra "(tun"/"(utun" exemption is ours, since setVpnContext may not have
+-    // run yet.
++    // only policy differs. The extra "(tun"/"(utun"/"(wsikev2" exemption is ours (the app's own tunnel
++    // devices, see NetworkUtils_linux::isVpnInterfaceName), since setVpnContext may not have run yet.
+     DnsLeakParse::parseResolvectl(strReply.toStdString(), excludeInterface.toStdString(), v4, v6,
+-                                  {"(tun", "(utun"}, warnToken);
++                                  {"(tun", "(utun", "(wsikev2)"}, warnToken);
+ }
+ 
+ static void getOSDefaultDnsServers_ResolvConf(const QStringList &excludeDnsServers,
+diff --git a/src/client/client-common/utils/network_utils/network_utils_linux.cpp b/src/client/client-common/utils/network_utils/network_utils_linux.cpp
+index df8cd1f7..3514e6c6 100644
+--- a/src/client/client-common/utils/network_utils/network_utils_linux.cpp
++++ b/src/client/client-common/utils/network_utils/network_utils_linux.cpp
+@@ -224,12 +224,30 @@ void getDefaultRoute(QString &outGatewayIp, QString &outInterfaceName, QString &
+     outGatewayIp.clear();
+     outAdapterIp.clear();
+ 
+-    int lowestMetric = INT32_MAX;
++    const QList<RoutingTableEntry> entries = getRoutingTableAsList();
++    const int index = selectDefaultRoute(entries, ignoreTun);
++    if (index >= 0) {
++        const RoutingTableEntry &entry = entries.at(index);
++        outInterfaceName = entry.interface;
++        outAdapterIp = getAdapterIp(entry.interface);
++        outGatewayIp = entry.gateway;
++    }
++}
+ 
+-    QList<RoutingTableEntry> entries = getRoutingTableAsList();
+-    for (const RoutingTableEntry& entry : std::as_const(entries)) {
+-        // if ignoring tun interfaces, remove them from contention
+-        if (ignoreTun && (entry.interface.startsWith("tun") || entry.interface.startsWith("utun"))) {
++bool isVpnInterfaceName(const QString &name)
++{
++    return name.startsWith(QStringLiteral("tun")) || name.startsWith(QStringLiteral("utun")) ||
++           name == QLatin1String(kIkev2InterfaceName);
++}
++
++int selectDefaultRoute(const QList<RoutingTableEntry> &entries, bool ignoreTun)
++{
++    int lowestMetric = INT32_MAX;
++    int result = -1;
++    for (int i = 0; i < entries.size(); ++i) {
++        const RoutingTableEntry &entry = entries.at(i);
++        // if ignoring the app's tunnel interfaces, remove them from contention
++        if (ignoreTun && isVpnInterfaceName(entry.interface)) {
+             continue;
+         }
+         // only consider routes which have a destination of 0.0.0.0.
+@@ -237,11 +255,10 @@ void getDefaultRoute(QString &outGatewayIp, QString &outInterfaceName, QString &
+         // if it has not yet passed a connectivity check
+         if (entry.metric < lowestMetric && entry.destination == "0.0.0.0") {
+             lowestMetric = entry.metric;
+-            outInterfaceName = entry.interface;
+-            outAdapterIp = getAdapterIp(entry.interface);
+-            outGatewayIp = entry.gateway;
++            result = i;
+         }
+     }
++    return result;
+ }
+ 
+ // Convert 32 hex digits (no separators) — the form used by /proc/net/ipv6_route — into a textual
+@@ -304,7 +321,7 @@ void getDefaultRouteV6(QString &outGatewayIp, QString &outInterfaceName, QString
+         }
+ 
+         const QString interface = split[9];
+-        if (interface == QStringLiteral("lo") || (ignoreTun && (interface.startsWith("tun") || interface.startsWith("utun")))) {
++        if (interface == QStringLiteral("lo") || (ignoreTun && isVpnInterfaceName(interface))) {
+             continue;
+         }
+ 
+diff --git a/src/client/client-common/utils/network_utils/network_utils_linux.h b/src/client/client-common/utils/network_utils/network_utils_linux.h
+index 3fa33172..e033a619 100644
+--- a/src/client/client-common/utils/network_utils/network_utils_linux.h
++++ b/src/client/client-common/utils/network_utils/network_utils_linux.h
+@@ -20,6 +20,19 @@ public:
+     QString destination;
+ };
+ 
++// Name of the XFRM interface the helper binds IKEv2 tunnels to (helper/linux/ikev2/ikev2_config.h).
++inline constexpr const char *kIkev2InterfaceName = "wsikev2";
++
++// True for the app's own tunnel devices: OpenVPN (tun*), WireGuard (utun*) and IKEv2 (wsikev2). These
++// must never be taken for the user's physical network: the tunnel routes (0/1, 128/1) win the default
++// route lookup, and treating the tunnel as a "new network" makes the engine re-apply that network's
++// connection settings and reconnect with another protocol.
++bool isVpnInterfaceName(const QString &name);
++
++// Index into entries of the default IPv4 route getDefaultRoute picks (lowest metric with destination
++// 0.0.0.0, skipping the app's tunnels when ignoreTun is set), or -1. Split out for the tests.
++int selectDefaultRoute(const QList<RoutingTableEntry> &entries, bool ignoreTun);
++
+ void getDefaultRoute(QString &outGatewayIp, QString &outInterfaceName, QString &outAdapterIp, bool ignoreTun = false);
+ 
+ // IPv6 sibling of getDefaultRoute: parses /proc/net/ipv6_route to find the lowest-metric ::/0
+diff --git a/src/client/engine/engine/connectionmanager/connectors/ikev2/ikev2connection_linux.cpp b/src/client/engine/engine/connectionmanager/connectors/ikev2/ikev2connection_linux.cpp
+index 5aa16a19..758e97ac 100644
+--- a/src/client/engine/engine/connectionmanager/connectors/ikev2/ikev2connection_linux.cpp
++++ b/src/client/engine/engine/connectionmanager/connectors/ikev2/ikev2connection_linux.cpp
+@@ -2,12 +2,10 @@
+ 
+ #include "utils/crashhandler.h"
+ #include "utils/log/categories.h"
++#include "utils/network_utils/network_utils_linux.h"
+ 
+ namespace {
+ 
+-// Name of the XFRM interface the helper creates (helper/linux/ikev2/ikev2_config.h).
+-const char *kIkev2InterfaceName = "wsikev2";
+-
+ constexpr unsigned long kConnectingPollMs = 250;
+ constexpr unsigned long kConnectedPollMs = 1000;
+ 
+@@ -144,7 +142,7 @@ void IKEv2Connection_linux::run()
+                 // Point-to-point XFRM interface: like WireGuard, the client address doubles as the
+                 // gateway so routing consumers emit "dev <iface>". IKEv2 is IPv4-only here.
+                 AdapterGatewayInfo info;
+-                info.setAdapterName(kIkev2InterfaceName);
++                info.setAdapterName(NetworkUtils_linux::kIkev2InterfaceName);
+                 const types::IpAddress vip(virtualIp.toStdString());
+                 info.addAdapterIp(vip);
+                 info.addGatewayIp(vip);

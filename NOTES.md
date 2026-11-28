@@ -1,0 +1,71 @@
+# Windscribe Linux + IKEv2 — CI reproduction kit
+
+Everything needed to rebuild the custom `.deb` (currently **2.25.8-ikev2.5**) and rerun all tests from a
+fresh upstream checkout. Contains no secrets, credentials or personal data.
+
+## Contents
+| Path | What |
+|---|---|
+| `patches/0001…0007-*.patch` | `git format-patch v2.25.8..ikev2` — apply in order with `git am -3` on top of upstream tag `v2.25.8` |
+| `docker/Dockerfile.builder-go125` | Go 1.25.14 overlay for the upstream builder image (`--build-arg BASE=<upstream image>`) |
+| `docker/Dockerfile.host-like` | Test image: `ubuntu:26.10` + strongSwan 6.0.7 (`charon-systemd`) |
+| `docker/Dockerfile.jammy` | Test image: `ubuntu:22.04` + strongSwan 5.9.5 (plain `charon` and `charon-systemd`) |
+| `scripts/ci-build.sh` | One script: checkout → patch → builder image → vcpkg → wstunnel → build → unit tests → leak tests |
+| `tests/` | Standalone copies of the test harness (the same files are added to the repo by the patches under `tools/linux-ikev2-tests/`) |
+
+## One command
+```bash
+WORKSPACE=$PWD/work ./scripts/ci-build.sh v2.25.8
+```
+Result: `work/out/windscribe_2.25.8-ikev2.5_amd64.deb` + `SHA256SUMS`; logs in `work/logs/`. Exit code ≠ 0 if
+any patch, build step or test fails.
+
+## Exact steps (what the script runs)
+```bash
+git clone https://github.com/Windscribe/Desktop-App.git && cd Desktop-App
+git checkout -b ikev2 v2.25.8                       # commit 9376c39eedb5ae1c3442498019814d7c10271e80
+git -c user.name=ci -c user.email=ci@localhost am -3 ../patches/*.patch
+git clone https://github.com/Windscribe/ws-vcpkg-registry.git ../ws-vcpkg-registry
+docker build --network host -t ws-builder .         # upstream Dockerfile: ubuntu:22.04, CMake 3.29.6, Go 1.22.5
+docker build --network host --build-arg BASE=ws-builder -t ws-builder-go125 -f docker/Dockerfile.builder-go125 docker
+# in ws-builder-go125, workspace mounted at /w, HOME=/w/.dockerhome, VCPKG_ROOT=/w/vcpkg, as the runner's uid:
+/w/ws-vcpkg-registry/install-vcpkg/vcpkg_install.sh /w/vcpkg
+cd Desktop-App/tools/deps && ./install_wstunnel
+cd Desktop-App/tools && ./build_all --dev-mode --build-tests
+# unit tests (docker run --network none):
+tools/linux-ikev2-tests/run_unit_tests.sh <build dir>
+# leak/safety tests (docker run --network none --cap-add NET_ADMIN --cap-add SYS_ADMIN):
+SRC=… ITEST_DIR=… OUT=… tools/linux-ikev2-tests/build_controller_itest.sh   # in the builder
+docker run … ws-itest-host  bash /it/run_controller_itest.sh   (CHARON=/usr/sbin/charon-systemd)
+docker run … ws-itest-jammy bash /it/run_controller_itest.sh   (CHARON=/usr/lib/ipsec/charon)
+```
+
+## Versions used for the current build
+| Item | Version |
+|---|---|
+| Upstream | Windscribe/Desktop-App tag `v2.25.8` (lightweight, unsigned tag) |
+| Builder base | `ubuntu:22.04` (upstream `Dockerfile`; digest at build time `sha256:b000e69a50ff940390233025e7a337fb8469b509e2334fa4d018ac30f3e18cdb`) |
+| Go | 1.25.14 (`a21ae5633a269bcd7e90cf767e48225633795e99d831742cbf3397064fee7712`) — **required**: upstream pins 1.22.5 but amneziawg-go needs ≥ 1.25 |
+| CMake | 3.29.6 in the image; vcpkg additionally downloads CMake 4.4.3 for itself |
+| vcpkg | Windscribe/ws-vcpkg-registry `3012065313af1adf459932c2b971d49ef25a49e3` → vcpkg commit `0699a19d0c6386247ce50d4dedbb8217d484d536` (Qt 6.12.0, Boost 1.92.0, …) |
+| Test image (new) | `ubuntu:26.10` (`sha256:29ac5e68db830ab61b7d77c1ffdb78c73f0631de88a5d77bf4399868f64f38dd`), strongSwan 6.0.7-1ubuntu3, iproute2 7.2.0, nftables 1.1.6 |
+| Test image (old) | `ubuntu:22.04`, strongSwan 5.9.5-2ubuntu2.8, iproute2 5.15.0 |
+
+## Runner requirements and expectations
+- Docker with permission to run `--cap-add NET_ADMIN --cap-add SYS_ADMIN` containers (GitHub-hosted
+  `ubuntu-latest` runners allow this) and a kernel with XFRM interfaces (`CONFIG_XFRM_INTERFACE`).
+- ~25 GB free disk. Cold build ≈ 45–60 min (Qt/Boost via vcpkg); with the vcpkg binary cache
+  (`$WORKSPACE/.dockerhome/.cache/vcpkg`) restored, a few minutes. Cache that directory (and
+  `$WORKSPACE/vcpkg/downloads`) between runs, e.g. with `actions/cache`.
+- Outbound internet during the build (apt, vcpkg sources, Go modules). Tests run with networking off.
+- The leak/safety tests take ≈ 6–8 min per strongSwan version (they include a 35 s rekey test and a
+  ~45 s server-outage/DPD test).
+
+## Caveats
+- Patch **0006** makes the in-app updater refuse to install official updates (they would remove IKEv2)
+  and shows: "This is a custom IKEv2 build. Get updates from
+  https://github.com/linxen-acc/windscribe_extra_linux/releases instead of installing the official update
+  (that would remove IKEv2)." The GUI and CLI both show it.
+- The package version suffix is set in `cmake/packaging_linux.cmake` (`WS_DEB_VERSION_SUFFIX "-ikev2.5"`).
+- Upstream tags are not signed; verify the checkout by commit hash (above) if that matters.
+- Builds are unsigned dev-mode builds (`--dev-mode`), as before.

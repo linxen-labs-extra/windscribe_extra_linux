@@ -1,0 +1,5 @@
+# Sealed integration-test image matching the user's OS (Ubuntu 26.10) and its strongSwan packages.
+FROM ubuntu:26.10
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update && apt-get install -y --no-install-recommends charon-systemd libcharon-extra-plugins libcharon-extauth-plugins \
+    iproute2 ca-certificates procps openssl iputils-ping nftables util-linux && rm -rf /var/lib/apt/lists/*

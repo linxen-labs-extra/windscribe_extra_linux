@@ -1,0 +1,5 @@
+# Sealed integration-test image: oldest supported Ubuntu (22.04) with the plain charon binary.
+FROM ubuntu:22.04
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update && apt-get install -y --no-install-recommends strongswan-charon charon-systemd libcharon-extra-plugins libcharon-extauth-plugins \
+    libstrongswan-extra-plugins libstrongswan-standard-plugins strongswan-swanctl iproute2 ca-certificates procps openssl iputils-ping nftables util-linux && rm -rf /var/lib/apt/lists/*

@@ -54,6 +54,19 @@ before it is published.
 
 ## Installation
 
+### With apt (recommended)
+
+Adds this project as an apt repository, so `sudo apt upgrade` keeps the IKEv2 build up to date and
+never swaps it for the official package:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/linxen-labs-extra/windscribe_extra_linux/main/apt/setup.sh | sudo sh
+```
+
+See [docs/APT.md](docs/APT.md) for what this changes and how to do it by hand.
+
+### Manually
+
 1. Download the `.deb` and `SHA256SUMS` from the [latest release](../../releases/latest).
 2. Check the download (optional, recommended):
    ```bash
@@ -76,8 +89,9 @@ If a connection fails, the logs are in `/var/log/windscribe/helper.log` and `/ru
 
 ## Updating
 
-New Windscribe versions are picked up automatically (see [How it works](#how-it-works)). When a new
-release appears here, install it the same way as above.
+New Windscribe versions are picked up automatically (see [How it works](#how-it-works)). With the apt
+repository, `sudo apt update && sudo apt upgrade` installs them. Otherwise install each new release
+the same way as above.
 
 > [!WARNING]
 > If the app offers to install an official Windscribe update, decline it. The official package would
@@ -124,7 +138,8 @@ The app, not strongSwan, owns routes and DNS. See [docs/ARCHITECTURE.md](docs/AR
 | [`scripts/ci-build.sh`](scripts/ci-build.sh) | Builds and tests everything from a fresh official checkout |
 | [`docker/`](docker) | Build container overlay and the two sealed test containers (strongSwan 6.0 and 5.9) |
 | [`tests/`](tests) | Reference copy of the test harness (the patches add the same files under `tools/linux-ikev2-tests/`) |
-| [`docs/`](docs) | [Architecture](docs/ARCHITECTURE.md), [building](docs/BUILDING.md) and [releasing](docs/RELEASING.md) |
+| [`apt/`](apt) | apt repository setup script, signing key and pin |
+| [`docs/`](docs) | [Architecture](docs/ARCHITECTURE.md), [building](docs/BUILDING.md), [releasing](docs/RELEASING.md) and [apt](docs/APT.md) |
 | [`.github/`](.github) | Build workflow, issue and pull request templates |
 
 ## Building from source

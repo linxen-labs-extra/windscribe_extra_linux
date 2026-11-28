@@ -8,7 +8,7 @@ The in-app updater downloads and installs the official package, which
 would silently replace this build and remove IKEv2. On Linux it now
 stops with a new UPDATE_VERSION_ERROR_CUSTOM_BUILD, and the GUI and CLI
 say: "This is a custom IKEv2 build. Get updates from
-https://github.com/linxen-acc/windscribe_extra_linux/releases instead of
+https://github.com/linxen-labs-extra/windscribe_extra_linux/releases instead of
 installing the official update (that would remove IKEv2)." The "update
 available" notice itself still shows, so new releases remain visible.
 
@@ -47,7 +47,7 @@ index 1a38851d..6ba1fb8b 100644
 -    UPDATE_VERSION_ERROR_ELEVATION_DECLINED = 10
 +    UPDATE_VERSION_ERROR_ELEVATION_DECLINED = 10,
 +    // Linux custom IKEv2 build: the in-app updater would install the official package and remove
-+    // IKEv2; updates come from https://github.com/linxen-acc/windscribe_extra_linux/releases instead.
++    // IKEv2; updates come from https://github.com/linxen-labs-extra/windscribe_extra_linux/releases instead.
 +    UPDATE_VERSION_ERROR_CUSTOM_BUILD = 11
  };
  
@@ -81,7 +81,7 @@ index 1ad34370..e2e7fb90 100644
 -                if (error == UPDATE_VERSION_ERROR_DL_FAIL) {
 +                if (error == UPDATE_VERSION_ERROR_CUSTOM_BUILD) {
 +                    titleText = "Custom IKEv2 build";
-+                    descText = "This is a custom IKEv2 build. Get updates from https://github.com/linxen-acc/windscribe_extra_linux/releases instead of installing the official update (that would remove IKEv2).";
++                    descText = "This is a custom IKEv2 build. Get updates from https://github.com/linxen-labs-extra/windscribe_extra_linux/releases instead of installing the official update (that would remove IKEv2).";
 +                } else if (error == UPDATE_VERSION_ERROR_DL_FAIL) {
                      descText = tr("Could not download update.  Please try again or use a different network.");
                      if (backend_->isDisconnected()) {
@@ -96,7 +96,7 @@ index 710760ac..fa60351c 100644
  {
 -    if (error == UPDATE_VERSION_ERROR_DL_FAIL) {
 +    if (error == UPDATE_VERSION_ERROR_CUSTOM_BUILD) {
-+        return QString("This is a custom IKEv2 build. Get updates from https://github.com/linxen-acc/windscribe_extra_linux/releases instead of installing the official update (that would remove IKEv2).");
++        return QString("This is a custom IKEv2 build. Get updates from https://github.com/linxen-labs-extra/windscribe_extra_linux/releases instead of installing the official update (that would remove IKEv2).");
 +    } else if (error == UPDATE_VERSION_ERROR_DL_FAIL) {
          return QString("Update error: download failed. Please try again or try a different network.");
      } else if (error == UPDATE_VERSION_ERROR_CANCELLED || error == UPDATE_VERSION_ERROR_ELEVATION_DECLINED) {

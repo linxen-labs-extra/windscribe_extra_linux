@@ -64,7 +64,7 @@ docker run … ws-itest-jammy bash /it/run_controller_itest.sh   (CHARON=/usr/li
 ## Caveats
 - Patch **0006** makes the in-app updater refuse to install official updates (they would remove IKEv2)
   and shows: "This is a custom IKEv2 build. Get updates from
-  https://github.com/linxen-acc/windscribe_extra_linux/releases instead of installing the official update
+  https://github.com/linxen-labs-extra/windscribe_extra_linux/releases instead of installing the official update
   (that would remove IKEv2)." The GUI and CLI both show it.
 - The package version suffix is set in `cmake/packaging_linux.cmake` (`WS_DEB_VERSION_SUFFIX "-ikev2.5"`).
 - Upstream tags are not signed; verify the checkout by commit hash (above) if that matters.

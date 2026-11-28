@@ -1,12 +1,12 @@
 # Building from source
 
-Everything needed to rebuild the `.deb` (currently **2.26.5-ikev2.5**) and rerun all tests from a
+Everything needed to rebuild the `.deb` (currently **2.26.4-ikev2.6**, from the v2.26.5 tag, whose source still reports version 2.26.4) and rerun all tests from a
 fresh upstream checkout. Contains no secrets, credentials or personal data.
 
 ## Contents
 | Path | What |
 |---|---|
-| `patches/0001…0007-*.patch` | `git format-patch v2.26.5..ikev2` — apply in order with `git am -3` on top of upstream tag `v2.26.5` (0008 adds the IKEv2 interface to the NetworkManager drop-in and route filter that 2.26 introduced) |
+| `patches/0001…0009-*.patch` | `git format-patch v2.26.5..ikev2` — apply in order with `git am -3` on top of upstream tag `v2.26.5` (0008 adds the IKEv2 interface to the NetworkManager drop-in and route filter that 2.26 introduced; 0009 adds Terminate Sockets) |
 | `docker/Dockerfile.builder-go125` | Go 1.25.14 overlay for the upstream builder image (`--build-arg BASE=<upstream image>`) |
 | `docker/Dockerfile.host-like` | Test image: `ubuntu:26.10` + strongSwan 6.0.7 (`charon-systemd`) |
 | `docker/Dockerfile.jammy` | Test image: `ubuntu:22.04` + strongSwan 5.9.5 (plain `charon` and `charon-systemd`) |
@@ -17,7 +17,7 @@ fresh upstream checkout. Contains no secrets, credentials or personal data.
 ```bash
 WORKSPACE=$PWD/work ./scripts/ci-build.sh v2.26.5
 ```
-Result: `work/out/windscribe_2.26.5-ikev2.5_amd64.deb` + `SHA256SUMS`; logs in `work/logs/`. Exit code ≠ 0 if
+Result: `work/out/windscribe_2.26.4-ikev2.6_amd64.deb` + `SHA256SUMS`; logs in `work/logs/`. Exit code ≠ 0 if
 any patch, build step or test fails.
 
 ## Exact steps (what the script runs)
@@ -66,6 +66,6 @@ docker run … ws-itest-jammy bash /it/run_controller_itest.sh   (CHARON=/usr/li
   and shows: "This is a custom IKEv2 build. Get updates from
   https://github.com/linxen-labs-extra/windscribe_extra_linux/releases instead of installing the official update
   (that would remove IKEv2)." The GUI and CLI both show it.
-- The package version suffix is set in `cmake/packaging_linux.cmake` (`WS_DEB_VERSION_SUFFIX "-ikev2.5"`).
+- The package version suffix is set in `cmake/packaging_linux.cmake` (`WS_DEB_VERSION_SUFFIX "-ikev2.6"`).
 - Upstream tags are not signed; verify the checkout by commit hash (above) if that matters.
 - Builds are unsigned dev-mode builds (`--dev-mode`), as before.

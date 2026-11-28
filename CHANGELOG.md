@@ -6,6 +6,17 @@ All notable changes to this project are documented here. The format follows
 
 ## Unreleased
 
+### Added
+- **Terminate Sockets** on Linux, as in the Windows app (*Preferences → Connection*). When the tunnel
+  comes up, TCP connections opened before it are closed, so they reconnect through the tunnel. Connections
+  to the local network are kept when *Allow LAN traffic* is on, loopback connections are always kept, and
+  app split tunneling is respected. Like on Windows, the option is on by default.
+
+### Changed
+- Build workflow uses the current versions of the GitHub actions (checkout, cache, upload-artifact).
+
+## 2.26.4-ikev2.5 - 2026-11-28
+
 ### Changed
 - Based on Windscribe **v2.26.5** (package `2.26.4-ikev2.5`, because upstream's v2.26.5 tag still reports version 2.26.4). The patches were rebased; new patch 0008 adds the
   `wsikev2` interface to v2.26's NetworkManager drop-in and route-event filter.

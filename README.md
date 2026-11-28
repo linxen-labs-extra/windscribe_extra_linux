@@ -6,7 +6,7 @@
 ![Platform](https://img.shields.io/badge/platform-Linux%20amd64%20(.deb)-lightgrey)
 
 An unofficial build of the [Windscribe desktop app](https://github.com/Windscribe/Desktop-App) for Linux
-that adds the **IKEv2** protocol, which the official Linux app does not offer. IKEv2 shows up in the
+that adds the **IKEv2** protocol and **Terminate Sockets**, which the official Linux app does not offer. IKEv2 shows up in the
 protocol list and works the same way it does in the Windows and macOS apps.
 
 This repository holds only a small set of patches and the build tooling. Every release is built
@@ -41,6 +41,9 @@ before it is published.
 - **No IPv6 leaks** while IKEv2 is up, even with the firewall turned off.
 - **Clean teardown**: routes, DNS, the tunnel interface and kernel state are removed after a disconnect,
   a crash of the helper or IKE daemon, or an uninstall.
+- **Terminate Sockets**, as on Windows (*Preferences → Connection*): when the VPN connects, TCP connections
+  opened before it are closed, so they reconnect through the tunnel instead of carrying on outside it.
+  Works with every protocol.
 - Everything else is the official app, unchanged: all other protocols, split tunneling, R.O.B.E.R.T., and so on.
 
 ## Requirements
@@ -84,7 +87,7 @@ release appears here, install it the same way as above.
 
 Download the official `.deb` from [windscribe.com](https://windscribe.com/download) and install it with
 the command below. `--allow-downgrades` is needed when the official version number is the same as or
-lower than this build's (for example `2.25.8` versus `2.25.8-ikev2.5`). Your settings are kept.
+lower than this build's (for example `2.26.4` versus `2.26.4-ikev2.6`). Your settings are kept.
 
 ```bash
 sudo apt install --allow-downgrades ./windscribe_<version>_amd64.deb

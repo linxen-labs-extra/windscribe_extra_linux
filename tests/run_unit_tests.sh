@@ -11,5 +11,5 @@ for t in *.test; do
     fi
 done
 echo "unit tests: $pass passed, $fail failed ${failed[*]}"
-grep -h "Totals\|all tests passed" /tmp/ikev2*.log
+grep -h "Totals\|all tests passed" /tmp/ikev2*.log /tmp/closetcp*.log
 [ $fail -eq 0 ]

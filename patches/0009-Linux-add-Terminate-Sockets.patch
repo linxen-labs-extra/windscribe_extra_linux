@@ -1,0 +1,1088 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "Windscribe Fork (local)" <fork@localhost>
+Date: Sat, 28 Nov 2026 12:28:38 +0000
+Subject: [PATCH] Linux: add Terminate Sockets
+
+The Windows app's "Terminate Sockets" option closes the TCP connections
+that were opened before the tunnel came up, so they reconnect through
+the tunnel instead of carrying on over the physical link. Linux had the
+setting but no implementation and no toggle.
+
+The helper now implements closeAllTcpConnections with the kernel's
+sock_diag interface: it dumps the TCP sockets and closes the selected
+ones with SOCK_DESTROY (as `ss -K` does), so applications see
+ECONNABORTED. Like on Windows it keeps listening sockets, the app's own
+connections (engine, OpenVPN over TCP, proxies) and, with "Allow LAN
+traffic", connections to LAN addresses, and it honours app split
+tunneling. Unlike Windows it never closes loopback connections, which
+never leave the machine. The engine calls it on connect, IP rotation
+and IP pinning, and the toggle appears in Preferences > Connection.
+
+Tests: closetcpconnections.test (policy and a live dry run), and a new
+sealed integration scenario that closes real connections while IKEv2
+is up. Package version suffix is now -ikev2.6.
+---
+ cmake/packaging_linux.cmake                   |   2 +-
+ src/client/engine/engine/engine.cpp           |   6 +-
+ .../engine/engine/helper/helper_linux.cpp     |   5 +
+ .../engine/engine/helper/helper_linux.h       |   1 +
+ .../backend/preferences/preferences.cpp       |   4 +-
+ .../backend/preferences/preferences.h         |   2 +-
+ .../connectionwindow/connectionwindowitem.cpp |   8 +-
+ src/helper/linux/CMakeLists.txt               |   1 +
+ src/helper/linux/close_tcp_connections.cpp    | 380 ++++++++++++++++++
+ src/helper/linux/close_tcp_connections.h      |  53 +++
+ src/helper/linux/process_command.cpp          |  14 +
+ src/helper/linux/process_command.h            |   2 +
+ .../linux/split_tunneling/split_tunneling.cpp |   7 +
+ .../linux/split_tunneling/split_tunneling.h   |   2 +
+ src/helper/linux/tests/CMakeLists.txt         |  11 +
+ .../linux/tests/closetcpconnections.test.cpp  | 185 +++++++++
+ .../build_controller_itest.sh                 |   2 +-
+ tools/linux-ikev2-tests/controller_itest.cpp  |  70 ++++
+ .../linux-ikev2-tests/run_controller_itest.sh |   1 +
+ tools/linux-ikev2-tests/run_unit_tests.sh     |   2 +-
+ 20 files changed, 745 insertions(+), 13 deletions(-)
+ create mode 100644 src/helper/linux/close_tcp_connections.cpp
+ create mode 100644 src/helper/linux/close_tcp_connections.h
+ create mode 100644 src/helper/linux/tests/closetcpconnections.test.cpp
+
+diff --git a/cmake/packaging_linux.cmake b/cmake/packaging_linux.cmake
+index d75f4bc..37336f5 100644
+--- a/cmake/packaging_linux.cmake
++++ b/cmake/packaging_linux.cmake
+@@ -87,7 +87,7 @@ endif()
+ # DEB Packaging
+ # Custom IKEv2 build: Debian revision appended to the package version so it is distinguishable from
+ # (and sorts above) the official package of the same app version. Bump on every custom release.
+-set(WS_DEB_VERSION_SUFFIX "-ikev2.5")
++set(WS_DEB_VERSION_SUFFIX "-ikev2.6")
+ if(BUILD_DEB)
+     set(DEB_PACKAGE_DIR "${CMAKE_BINARY_DIR}/debian_package")
+     ws_resolve_output_name("${WS_LINUX_OUTPUT_NAME}" DEB_PACKAGE_NAME)
+diff --git a/src/client/engine/engine/engine.cpp b/src/client/engine/engine/engine.cpp
+index 9904f7b..12b1b70 100644
+--- a/src/client/engine/engine/engine.cpp
++++ b/src/client/engine/engine/engine.cpp
+@@ -1619,7 +1619,7 @@ void Engine::onConnectionManagerConnected()
+ 
+     if (engineSettings_.isTerminateSockets())
+     {
+-#ifdef Q_OS_WIN
++#if defined(Q_OS_WIN) || defined(Q_OS_LINUX)
+         helper_->closeAllTcpConnections(engineSettings_.isAllowLanTraffic());
+ #endif
+     }
+@@ -3406,7 +3406,7 @@ void Engine::onIpRotateFinished(bool success)
+     emit ipRotateResult(success);
+ 
+     if (success) {
+-#ifdef Q_OS_WIN
++#if defined(Q_OS_WIN) || defined(Q_OS_LINUX)
+         if (engineSettings_.isTerminateSockets()) {
+             helper_->closeAllTcpConnections(engineSettings_.isAllowLanTraffic());
+         }
+@@ -3421,7 +3421,7 @@ void Engine::onIpRotateFinished(bool success)
+ void Engine::onIpPinFinished(const QString &ip)
+ {
+     if (!ip.isEmpty()) {
+-#ifdef Q_OS_WIN
++#if defined(Q_OS_WIN) || defined(Q_OS_LINUX)
+         if (engineSettings_.isTerminateSockets()) {
+             helper_->closeAllTcpConnections(engineSettings_.isAllowLanTraffic());
+         }
+diff --git a/src/client/engine/engine/helper/helper_linux.cpp b/src/client/engine/engine/helper/helper_linux.cpp
+index e98a95d..7c2e7f2 100644
+--- a/src/client/engine/engine/helper/helper_linux.cpp
++++ b/src/client/engine/engine/helper/helper_linux.cpp
+@@ -14,6 +14,11 @@ void Helper_linux::setDnsLeakProtectEnabled(bool bEnabled)
+     sendCommand(HelperCommand::setDnsLeakProtectEnabled, config);
+ }
+ 
++void Helper_linux::closeAllTcpConnections(bool isKeepLocalSockets)
++{
++    sendCommand(HelperCommand::closeAllTcpConnections, isKeepLocalSockets);
++}
++
+ void Helper_linux::setGaiIpv4PriorityEnabled(bool bEnabled)
+ {
+     sendCommand(HelperCommand::setGaiIpv4PriorityEnabled, bEnabled);
+diff --git a/src/client/engine/engine/helper/helper_linux.h b/src/client/engine/engine/helper/helper_linux.h
+index 4d62836..cc77541 100644
+--- a/src/client/engine/engine/helper/helper_linux.h
++++ b/src/client/engine/engine/helper/helper_linux.h
+@@ -12,6 +12,7 @@ public:
+     void setDnsLeakProtectEnabled(bool bEnabled);
+     void setGaiIpv4PriorityEnabled(bool bEnabled);
+     void setOpenVpnDcoMode(bool useDco);
++    void closeAllTcpConnections(bool isKeepLocalSockets);
+ 
+     QString installerStageAndVerify(const QString &srcPath);
+ };
+diff --git a/src/client/frontend/frontend-common/backend/preferences/preferences.cpp b/src/client/frontend/frontend-common/backend/preferences/preferences.cpp
+index 094e9d4..89d1f63 100644
+--- a/src/client/frontend/frontend-common/backend/preferences/preferences.cpp
++++ b/src/client/frontend/frontend-common/backend/preferences/preferences.cpp
+@@ -372,7 +372,7 @@ void Preferences::setPacketSize(const types::PacketSize &ps)
+     }
+ }
+ 
+-#if defined(Q_OS_WIN)
++#if defined(Q_OS_WIN) || defined(Q_OS_LINUX)
+ bool Preferences::isTerminateSockets() const
+ {
+     return engineSettings_.isTerminateSockets();
+@@ -770,7 +770,7 @@ void Preferences::setEngineSettings(const types::EngineSettings &es, bool fromJs
+     isSettingEngineSettings_ = true;
+     setLanguage(es.language());
+     setUpdateChannel(es.updateChannel());
+-#if defined(Q_OS_WIN)
++#if defined(Q_OS_WIN) || defined(Q_OS_LINUX)
+     setTerminateSockets(es.isTerminateSockets());
+ #endif
+     setAPIAntiCensorship(es.isAPIAntiCensorship());
+diff --git a/src/client/frontend/frontend-common/backend/preferences/preferences.h b/src/client/frontend/frontend-common/backend/preferences/preferences.h
+index c846080..23c3143 100644
+--- a/src/client/frontend/frontend-common/backend/preferences/preferences.h
++++ b/src/client/frontend/frontend-common/backend/preferences/preferences.h
+@@ -91,7 +91,7 @@ public:
+     void setPacketSize(const types::PacketSize &ps);
+ 
+ 
+-#if defined(Q_OS_WIN)
++#if defined(Q_OS_WIN) || defined(Q_OS_LINUX)
+     bool isTerminateSockets() const;
+     void setTerminateSockets(bool b);
+ #endif
+diff --git a/src/client/frontend/gui/preferenceswindow/connectionwindow/connectionwindowitem.cpp b/src/client/frontend/gui/preferenceswindow/connectionwindow/connectionwindowitem.cpp
+index 30f91d7..580f80b 100644
+--- a/src/client/frontend/gui/preferenceswindow/connectionwindow/connectionwindowitem.cpp
++++ b/src/client/frontend/gui/preferenceswindow/connectionwindow/connectionwindowitem.cpp
+@@ -112,7 +112,7 @@ ConnectionWindowItem::ConnectionWindowItem(ScalableGraphicsObject *parent, Prefe
+     allowLanTrafficGroup_->addItem(checkBoxAllowLanTraffic_);
+     addItem(allowLanTrafficGroup_);
+ 
+-#if defined(Q_OS_WIN)
++#if defined(Q_OS_WIN) || defined(Q_OS_LINUX)
+     terminateSocketsGroup_ = new PreferenceGroup(this);
+     terminateSocketsItem_ = new ToggleItem(terminateSocketsGroup_, tr("Terminate Sockets"));
+     terminateSocketsItem_->setIcon(ImageResourcesSvg::instance().getIndependentPixmap("preferences/TERMINATE_SOCKETS"));
+@@ -264,7 +264,7 @@ void ConnectionWindowItem::onPacketSizePreferencesChangedByUser(const types::Pac
+ 
+ void ConnectionWindowItem::onTerminateSocketsPreferencesChangedByUser(bool isChecked)
+ {
+-#if defined(Q_OS_WIN)
++#if defined(Q_OS_WIN) || defined(Q_OS_LINUX)
+     preferences_->setTerminateSockets(isChecked);
+ #endif
+ }
+@@ -309,7 +309,7 @@ void ConnectionWindowItem::onPacketSizePreferencesChanged(const types::PacketSiz
+ 
+ void ConnectionWindowItem::onTerminateSocketsPreferencesChanged(bool b)
+ {
+-#if defined(Q_OS_WIN)
++#if defined(Q_OS_WIN) || defined(Q_OS_LINUX)
+     terminateSocketsItem_->setState(b);
+ #endif
+ }
+@@ -376,7 +376,7 @@ void ConnectionWindowItem::onLanguageChanged()
+                                              QString("https://%1/features/lan-traffic").arg(HardcodedSettings::instance().windscribeServerUrl()));
+     checkBoxAllowLanTraffic_->setCaption(tr("Allow LAN Traffic"));
+ 
+-#if defined(Q_OS_WIN)
++#if defined(Q_OS_WIN) || defined(Q_OS_LINUX)
+     terminateSocketsItem_->setCaption(tr("Terminate Sockets"));
+     terminateSocketsItem_->setDescription(tr("Close all active TCP sockets when the VPN tunnel is established."),
+                                           QString("https://%1/features/tcp-socket-termination").arg(HardcodedSettings::instance().windscribeServerUrl()));
+diff --git a/src/helper/linux/CMakeLists.txt b/src/helper/linux/CMakeLists.txt
+index aed9503..57351d5 100644
+--- a/src/helper/linux/CMakeLists.txt
++++ b/src/helper/linux/CMakeLists.txt
+@@ -33,6 +33,7 @@ set(SOURCES
+     ../common/wireguardcommunicator_posix.cpp
+     clear_wifi_history/clear_wifi_history.cpp
+     dnsleakprotect.cpp
++    close_tcp_connections.cpp
+     firewallcontroller.cpp
+     firewallonboot.cpp
+     ikev2/ikev2_config.cpp
+diff --git a/src/helper/linux/close_tcp_connections.cpp b/src/helper/linux/close_tcp_connections.cpp
+new file mode 100644
+index 0000000..8d34634
+--- /dev/null
++++ b/src/helper/linux/close_tcp_connections.cpp
+@@ -0,0 +1,380 @@
++#include "close_tcp_connections.h"
++
++#include <arpa/inet.h>
++#include <dirent.h>
++#include <errno.h>
++#include <linux/inet_diag.h>
++#include <linux/netlink.h>
++#include <linux/sock_diag.h>
++#include <netinet/tcp.h>  // TCP_ESTABLISHED etc.
++#include <netinet/in.h>
++#include <pwd.h>
++#include <string.h>
++#include <sys/socket.h>
++#include <unistd.h>
++
++#include <cstdlib>
++#include <fstream>
++#include <map>
++#include <spdlog/spdlog.h>
++#include <vector>
++
++namespace CloseTcpConnections
++{
++
++namespace
++{
++
++bool inRange4(const uint8_t *a, uint8_t b0, uint8_t b1, int prefix)
++{
++    const uint32_t addr = (uint32_t(a[0]) << 24) | (uint32_t(a[1]) << 16) | (uint32_t(a[2]) << 8) | a[3];
++    const uint32_t net = (uint32_t(b0) << 24) | (uint32_t(b1) << 16);
++    const uint32_t mask = prefix == 0 ? 0 : ~uint32_t(0) << (32 - prefix);
++    return (addr & mask) == (net & mask);
++}
++
++bool isV4Mapped(const uint8_t *a)
++{
++    static const uint8_t kPrefix[12] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff};
++    return memcmp(a, kPrefix, sizeof(kPrefix)) == 0;
++}
++
++// The TCP states whose sockets are closed: everything with a live connection. LISTEN sockets are
++// servers, TIME_WAIT and CLOSE ones have no connection left, and SYN_RECV ones are half-open incoming
++// connections that belong to a listener.
++constexpr uint32_t kStates = (1u << TCP_ESTABLISHED) | (1u << TCP_SYN_SENT) | (1u << TCP_FIN_WAIT1) |
++                             (1u << TCP_FIN_WAIT2) | (1u << TCP_CLOSE_WAIT) | (1u << TCP_LAST_ACK) |
++                             (1u << TCP_CLOSING);
++
++struct DiagSocket
++{
++    uint8_t family;
++    uint8_t state;
++    inet_diag_sockid id;
++    uint32_t inode;
++    uint32_t uid;
++};
++
++struct Owner
++{
++    bool app = false;
++    bool ctrld = false;
++    bool splitGroup = false;
++};
++
++bool dumpSockets(int family, std::vector<DiagSocket> &out)
++{
++    const int fd = socket(AF_NETLINK, SOCK_DGRAM | SOCK_CLOEXEC, NETLINK_SOCK_DIAG);
++    if (fd < 0) {
++        spdlog::error("closeAllTcpConnections: netlink socket failed: {}", strerror(errno));
++        return false;
++    }
++
++    struct {
++        nlmsghdr nlh;
++        inet_diag_req_v2 req;
++    } msg;
++    memset(&msg, 0, sizeof(msg));
++    msg.nlh.nlmsg_len = sizeof(msg);
++    msg.nlh.nlmsg_type = SOCK_DIAG_BY_FAMILY;
++    msg.nlh.nlmsg_flags = NLM_F_REQUEST | NLM_F_DUMP;
++    msg.nlh.nlmsg_seq = 1;
++    msg.req.sdiag_family = family;
++    msg.req.sdiag_protocol = IPPROTO_TCP;
++    msg.req.idiag_states = kStates;
++
++    if (send(fd, &msg, sizeof(msg), 0) < 0) {
++        spdlog::error("closeAllTcpConnections: sock_diag dump request failed: {}", strerror(errno));
++        close(fd);
++        return false;
++    }
++
++    std::vector<char> buf(64 * 1024);
++    bool ok = true;
++    bool done = false;
++    while (!done) {
++        const ssize_t len = recv(fd, buf.data(), buf.size(), 0);
++        if (len < 0) {
++            if (errno == EINTR) {
++                continue;
++            }
++            spdlog::error("closeAllTcpConnections: sock_diag dump failed: {}", strerror(errno));
++            ok = false;
++            break;
++        }
++        if (len == 0) {
++            break;
++        }
++        int remaining = static_cast<int>(len);
++        for (nlmsghdr *h = reinterpret_cast<nlmsghdr *>(buf.data()); NLMSG_OK(h, remaining); h = NLMSG_NEXT(h, remaining)) {
++            if (h->nlmsg_type == NLMSG_DONE) {
++                done = true;
++                break;
++            }
++            if (h->nlmsg_type == NLMSG_ERROR) {
++                const nlmsgerr *err = static_cast<const nlmsgerr *>(NLMSG_DATA(h));
++                spdlog::error("closeAllTcpConnections: sock_diag dump error: {}", strerror(-err->error));
++                ok = false;
++                done = true;
++                break;
++            }
++            if (h->nlmsg_type != SOCK_DIAG_BY_FAMILY || h->nlmsg_len < NLMSG_LENGTH(sizeof(inet_diag_msg))) {
++                continue;
++            }
++            const inet_diag_msg *d = static_cast<const inet_diag_msg *>(NLMSG_DATA(h));
++            out.push_back({d->idiag_family, d->idiag_state, d->id, d->idiag_inode, d->idiag_uid});
++        }
++    }
++    close(fd);
++    return ok;
++}
++
++// Returns 0 when the socket was closed or is already gone, otherwise the negative errno.
++int destroySocket(int fd, const DiagSocket &s)
++{
++    struct {
++        nlmsghdr nlh;
++        inet_diag_req_v2 req;
++    } msg;
++    memset(&msg, 0, sizeof(msg));
++    msg.nlh.nlmsg_len = sizeof(msg);
++    msg.nlh.nlmsg_type = SOCK_DESTROY;
++    msg.nlh.nlmsg_flags = NLM_F_REQUEST | NLM_F_ACK;
++    msg.nlh.nlmsg_seq = 2;
++    msg.req.sdiag_family = s.family;
++    msg.req.sdiag_protocol = IPPROTO_TCP;
++    msg.req.idiag_states = 1u << s.state;
++    msg.req.id = s.id;
++
++    if (send(fd, &msg, sizeof(msg), 0) < 0) {
++        return -errno;
++    }
++    char buf[512];
++    for (;;) {
++        const ssize_t len = recv(fd, buf, sizeof(buf), 0);
++        if (len < 0) {
++            if (errno == EINTR) {
++                continue;
++            }
++            return -errno;
++        }
++        const nlmsghdr *h = reinterpret_cast<const nlmsghdr *>(buf);
++        if (len < static_cast<ssize_t>(sizeof(nlmsghdr)) || h->nlmsg_type != NLMSG_ERROR) {
++            return -EPROTO;
++        }
++        const int error = static_cast<const nlmsgerr *>(NLMSG_DATA(h))->error;
++        // ENOENT: the connection closed by itself between the dump and this request.
++        return error == -ENOENT ? 0 : error;
++    }
++}
++
++bool isSplitTunnelCgroup(const std::string &cgroupFile)
++{
++    std::ifstream in(cgroupFile);
++    std::string line;
++    const std::string group = "/" WS_PRODUCT_NAME_LOWER;
++    while (std::getline(in, line)) {
++        // id:controllers:path
++        const size_t c1 = line.find(':');
++        const size_t c2 = c1 == std::string::npos ? std::string::npos : line.find(':', c1 + 1);
++        if (c2 == std::string::npos) {
++            continue;
++        }
++        const std::string controllers = line.substr(c1 + 1, c2 - c1 - 1);
++        const std::string path = line.substr(c2 + 1);
++        if (controllers.find("net_cls") != std::string::npos &&
++            (path == group || path.compare(0, group.size() + 1, group + "/") == 0)) {
++            return true;
++        }
++    }
++    return false;
++}
++
++std::string readLink(const std::string &path)
++{
++    char buf[4096];
++    const ssize_t n = readlink(path.c_str(), buf, sizeof(buf) - 1);
++    return n < 0 ? std::string() : std::string(buf, n);
++}
++
++// Maps socket inodes to the processes that hold them.
++std::map<uint32_t, Owner> socketOwners()
++{
++    std::map<uint32_t, Owner> owners;
++    const std::string installDir = WS_LINUX_INSTALL_DIR "/";
++    DIR *proc = opendir("/proc");
++    if (!proc) {
++        return owners;
++    }
++    while (dirent *pe = readdir(proc)) {
++        const char *pid = pe->d_name;
++        if (*pid < '0' || *pid > '9') {
++            continue;
++        }
++        const std::string base = std::string("/proc/") + pid;
++        const std::string fdDir = base + "/fd";
++        DIR *fds = opendir(fdDir.c_str());
++        if (!fds) {
++            continue;
++        }
++        bool haveOwner = false;
++        Owner owner;
++        while (dirent *fe = readdir(fds)) {
++            if (fe->d_name[0] == '.') {
++                continue;
++            }
++            const std::string target = readLink(fdDir + "/" + fe->d_name);
++            if (target.compare(0, 8, "socket:[") != 0) {
++                continue;
++            }
++            const uint32_t inode = static_cast<uint32_t>(strtoul(target.c_str() + 8, nullptr, 10));
++            if (inode == 0) {
++                continue;
++            }
++            if (!haveOwner) {
++                const std::string exe = readLink(base + "/exe");
++                owner.app = exe.compare(0, installDir.size(), installDir) == 0;
++                const size_t slash = exe.rfind('/');
++                owner.ctrld = owner.app && exe.find("ctrld", slash == std::string::npos ? 0 : slash) != std::string::npos;
++                owner.splitGroup = isSplitTunnelCgroup(base + "/cgroup");
++                haveOwner = true;
++            }
++            Owner &o = owners[inode];
++            o.app = o.app || owner.app;
++            o.ctrld = o.ctrld || owner.ctrld;
++            o.splitGroup = o.splitGroup || owner.splitGroup;
++        }
++        closedir(fds);
++    }
++    closedir(proc);
++    return owners;
++}
++
++}  // namespace
++
++bool isLoopbackAddress(int family, const uint8_t *a)
++{
++    if (family == AF_INET) {
++        return a[0] == 127;
++    }
++    if (isV4Mapped(a)) {
++        return a[12] == 127;
++    }
++    static const uint8_t kLoopback6[16] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1};
++    return memcmp(a, kLoopback6, 16) == 0;
++}
++
++bool isLocalAddress(int family, const uint8_t *a)
++{
++    if (family == AF_INET6 && isV4Mapped(a)) {
++        return isLocalAddress(AF_INET, a + 12);
++    }
++    if (family == AF_INET) {
++        return inRange4(a, 10, 0, 8) || inRange4(a, 169, 254, 16) || inRange4(a, 172, 16, 12) ||
++               inRange4(a, 192, 168, 16) || inRange4(a, 224, 0, 4);
++    }
++    return (a[0] == 0xfe && (a[1] & 0xc0) == 0x80)  // fe80::/10 link-local
++           || (a[0] & 0xfe) == 0xfc                  // fc00::/7 unique local
++           || a[0] == 0xff;                          // ff00::/8 multicast
++}
++
++bool shouldClose(const SocketInfo &s, const Options &opt)
++{
++    if (s.listening) {
++        return false;
++    }
++    // Loopback connections never leave the machine; closing them would only break local services.
++    if (isLoopbackAddress(s.family, s.remote)) {
++        return false;
++    }
++    if (opt.keepLocalSockets && isLocalAddress(s.family, s.remote)) {
++        return false;
++    }
++    // The DNS proxy's upstream connections must move into the tunnel too.
++    if (s.ownedByCtrld) {
++        return true;
++    }
++    // The app's own connections: the engine's API calls, and OpenVPN-over-TCP and the proxies that
++    // carry the tunnel itself.
++    if (s.ownedByApp) {
++        return false;
++    }
++    if (opt.splitTunnelingActive) {
++        if (opt.splitTunnelingExclude && s.inSplitTunnelGroup) {
++            return false;  // this app bypasses the VPN, its connections are left alone
++        }
++        if (!opt.splitTunnelingExclude && !s.inSplitTunnelGroup) {
++            return false;  // only the listed apps use the VPN
++        }
++    }
++    return true;
++}
++
++Result closeAllTcpConnections(const Options &opt)
++{
++    Result result;
++    std::vector<DiagSocket> sockets;
++    dumpSockets(AF_INET, sockets);
++    dumpSockets(AF_INET6, sockets);
++    if (sockets.empty()) {
++        spdlog::info("closeAllTcpConnections: no TCP connections");
++        return result;
++    }
++
++    const std::map<uint32_t, Owner> owners = socketOwners();
++    const struct passwd *pw = getpwnam(WS_PRODUCT_NAME_LOWER);
++    const bool haveServiceUid = pw != nullptr;
++    const uid_t serviceUid = pw ? pw->pw_uid : 0;
++
++    const int fd = socket(AF_NETLINK, SOCK_DGRAM | SOCK_CLOEXEC, NETLINK_SOCK_DIAG);
++    if (fd < 0) {
++        spdlog::error("closeAllTcpConnections: netlink socket failed: {}", strerror(errno));
++        result.failed = static_cast<int>(sockets.size());
++        return result;
++    }
++
++    for (const DiagSocket &d : sockets) {
++        SocketInfo s;
++        s.family = d.family;
++        memcpy(s.remote, d.id.idiag_dst, d.family == AF_INET ? 4 : 16);
++        const auto it = d.inode ? owners.find(d.inode) : owners.end();
++        if (it != owners.end()) {
++            s.ownedByApp = it->second.app;
++            s.ownedByCtrld = it->second.ctrld;
++            s.inSplitTunnelGroup = it->second.splitGroup;
++        }
++        // The tunnel's own helpers run as the service user.
++        if (haveServiceUid && d.uid == serviceUid && !s.ownedByCtrld) {
++            s.ownedByApp = true;
++        }
++
++        if (!shouldClose(s, opt)) {
++            ++result.kept;
++            continue;
++        }
++        if (opt.dryRun) {
++            ++result.closed;
++            continue;
++        }
++        const int error = destroySocket(fd, d);
++        if (error == 0) {
++            ++result.closed;
++        } else if (error == -EOPNOTSUPP) {
++            result.unsupported = true;
++            ++result.failed;
++            break;  // the kernel can't do it for any socket
++        } else {
++            ++result.failed;
++            spdlog::debug("closeAllTcpConnections: SOCK_DESTROY failed: {}", strerror(-error));
++        }
++    }
++    close(fd);
++
++    if (result.unsupported) {
++        spdlog::warn("closeAllTcpConnections: the kernel does not support closing sockets (CONFIG_INET_DIAG_DESTROY)");
++    }
++    spdlog::info("closeAllTcpConnections: closed {}, kept {}, failed {}", result.closed, result.kept, result.failed);
++    return result;
++}
++
++}  // namespace CloseTcpConnections
+diff --git a/src/helper/linux/close_tcp_connections.h b/src/helper/linux/close_tcp_connections.h
+new file mode 100644
+index 0000000..a97609e
+--- /dev/null
++++ b/src/helper/linux/close_tcp_connections.h
+@@ -0,0 +1,53 @@
++#pragma once
++
++// "Terminate Sockets" on Linux (custom build): when the tunnel comes up, close the TCP connections that
++// were opened before it, so that they reconnect through the tunnel instead of carrying on over the
++// physical link. This matches the Windows helper's CloseTcpConnections. The kernel closes each socket
++// through the sock_diag SOCK_DESTROY request (CONFIG_INET_DIAG_DESTROY), as `ss -K` does; the
++// application sees ECONNABORTED.
++
++#include <cstdint>
++#include <string>
++
++namespace CloseTcpConnections
++{
++
++// What the policy needs to know about one socket.
++struct SocketInfo
++{
++    int family = 0;              // AF_INET or AF_INET6
++    uint8_t remote[16] = {};     // remote address, network byte order (4 bytes used for AF_INET)
++    bool listening = false;
++    bool ownedByApp = false;     // owned by one of the app's own processes (engine, OpenVPN, proxies)
++    bool ownedByCtrld = false;   // owned by the app's ctrld DNS proxy (always closed, as on Windows)
++    bool inSplitTunnelGroup = false;  // owned by an app in the split-tunneling cgroup
++};
++
++struct Options
++{
++    bool keepLocalSockets = false;    // "Allow LAN traffic": keep connections to LAN addresses
++    bool splitTunnelingActive = false;
++    bool splitTunnelingExclude = true;  // true: listed apps bypass the VPN; false: only they use it
++    bool dryRun = false;  // only count what would be closed (tests)
++};
++
++// Loopback, IPv4 private and link-local ranges, multicast, IPv6 link-local and unique-local ranges.
++// IPv4-mapped IPv6 addresses are checked as IPv4. Loopback is reported separately.
++bool isLoopbackAddress(int family, const uint8_t *addr);
++bool isLocalAddress(int family, const uint8_t *addr);
++
++// Whether a socket must be closed. Pure function, so that it can be unit tested.
++bool shouldClose(const SocketInfo &s, const Options &opt);
++
++struct Result
++{
++    int closed = 0;  // with dryRun: would be closed
++    int kept = 0;
++    int failed = 0;
++    bool unsupported = false;  // the kernel has no SOCK_DESTROY support
++};
++
++// Closes the TCP connections that shouldClose() selects. Needs CAP_NET_ADMIN (the helper runs as root).
++Result closeAllTcpConnections(const Options &opt);
++
++}  // namespace CloseTcpConnections
+diff --git a/src/helper/linux/process_command.cpp b/src/helper/linux/process_command.cpp
+index 44a51b8..821d876 100644
+--- a/src/helper/linux/process_command.cpp
++++ b/src/helper/linux/process_command.cpp
+@@ -16,6 +16,7 @@
+ #include "../common/spawn_posix.h"
+ #include "../common/validation_posix.h"
+ #include "clear_wifi_history/clear_wifi_history.h"
++#include "close_tcp_connections.h"
+ #include "dnsleakprotect.h"
+ #include "firewallcontroller.h"
+ #include "firewallonboot.h"
+@@ -523,6 +524,19 @@ std::string setGaiIpv4PriorityEnabled(const std::string &pars)
+     return std::string();
+ }
+ 
++std::string closeAllTcpConnections(const std::string &pars)
++{
++    WS_DEBUG_TRACE_SCOPE("closeAllTcpConnections");
++    bool keepLocalSockets = false;
++    deserializePars(pars, keepLocalSockets);
++    spdlog::info("closeAllTcpConnections: keepLocalSockets = {}", keepLocalSockets);
++    CloseTcpConnections::Options opt;
++    opt.keepLocalSockets = keepLocalSockets;
++    SplitTunneling::instance().appSplitTunnelingState(opt.splitTunnelingActive, opt.splitTunnelingExclude);
++    CloseTcpConnections::closeAllTcpConnections(opt);
++    return std::string();
++}
++
+ std::string clearWifiHistoryData(const std::string &pars)
+ {
+     WS_DEBUG_TRACE_SCOPE("clearWifiHistoryData");
+diff --git a/src/helper/linux/process_command.h b/src/helper/linux/process_command.h
+index dd26178..4983a02 100644
+--- a/src/helper/linux/process_command.h
++++ b/src/helper/linux/process_command.h
+@@ -25,6 +25,7 @@ std::string startStunnel(const std::string &pars);
+ std::string startWstunnel(const std::string &pars);
+ std::string setDnsLeakProtectEnabled(const std::string &pars);
+ std::string setGaiIpv4PriorityEnabled(const std::string &pars);
++std::string closeAllTcpConnections(const std::string &pars);
+ std::string clearWifiHistoryData(const std::string &pars);
+ std::string setOpenVpnDcoMode(const std::string &pars);
+ std::string installerStageAndVerify(const std::string &pars);
+@@ -56,6 +57,7 @@ static const std::map<const HelperCommand, std::function<std::string(const std::
+     { HelperCommand::setDnsLeakProtectEnabled, setDnsLeakProtectEnabled },
+     { HelperCommand::setGaiIpv4PriorityEnabled, setGaiIpv4PriorityEnabled },
+     { HelperCommand::clearWifiHistoryData, clearWifiHistoryData },
++    { HelperCommand::closeAllTcpConnections, closeAllTcpConnections },
+     { HelperCommand::setOpenVpnDcoMode, setOpenVpnDcoMode },
+     { HelperCommand::installerStageAndVerify, installerStageAndVerify },
+     { HelperCommand::installerCleanupStaged, installerCleanupStaged },
+diff --git a/src/helper/linux/split_tunneling/split_tunneling.cpp b/src/helper/linux/split_tunneling/split_tunneling.cpp
+index 94f22ed..6560fb1 100644
+--- a/src/helper/linux/split_tunneling/split_tunneling.cpp
++++ b/src/helper/linux/split_tunneling/split_tunneling.cpp
+@@ -122,3 +122,10 @@ bool SplitTunneling::updateState()
+         connectStatus_.defaultAdapter.adapterIpV6.toString());
+     return true;
+ }
++
++void SplitTunneling::appSplitTunnelingState(bool &isActive, bool &isExclude)
++{
++    std::lock_guard<std::mutex> guard(mutex_);
++    isActive = isSplitTunnelActive_ && !apps_.empty();
++    isExclude = isExclude_;
++}
+diff --git a/src/helper/linux/split_tunneling/split_tunneling.h b/src/helper/linux/split_tunneling/split_tunneling.h
+index 7fa17d8..cb93a5e 100644
+--- a/src/helper/linux/split_tunneling/split_tunneling.h
++++ b/src/helper/linux/split_tunneling/split_tunneling.h
+@@ -22,6 +22,8 @@ public:
+     bool setConnectParams(ConnectStatus &connectStatus);
+     void setSplitTunnelingParams(bool isActive, bool isExclude, const std::vector<std::string> &apps,
+                                  const std::vector<std::string> &ips, const std::vector<std::string> &hosts, bool isAllowLanTraffic);
++    // Terminate Sockets (custom build): whether app split tunneling is on, and in which mode.
++    void appSplitTunnelingState(bool &isActive, bool &isExclude);
+ 
+ private:
+     std::mutex mutex_;
+diff --git a/src/helper/linux/tests/CMakeLists.txt b/src/helper/linux/tests/CMakeLists.txt
+index 75493c7..b6858d5 100644
+--- a/src/helper/linux/tests/CMakeLists.txt
++++ b/src/helper/linux/tests/CMakeLists.txt
+@@ -103,4 +103,15 @@ if(IS_BUILD_TESTS)
+     )
+     set_target_properties(ikev2config.test PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
+     ws_add_test(ikev2config)
++
++    # Terminate Sockets (custom build): which TCP connections are closed, plus a live socket dump.
++    add_executable(closetcpconnections.test
++        closetcpconnections.test.cpp
++        ../close_tcp_connections.cpp
++    )
++    target_link_libraries(closetcpconnections.test PRIVATE
++        spdlog::spdlog
++    )
++    set_target_properties(closetcpconnections.test PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
++    ws_add_test(closetcpconnections)
+ endif(IS_BUILD_TESTS)
+diff --git a/src/helper/linux/tests/closetcpconnections.test.cpp b/src/helper/linux/tests/closetcpconnections.test.cpp
+new file mode 100644
+index 0000000..ed0f056
+--- /dev/null
++++ b/src/helper/linux/tests/closetcpconnections.test.cpp
+@@ -0,0 +1,185 @@
++// Terminate Sockets on Linux (custom build): which connections are closed when the tunnel comes up,
++// and a live dry run that checks the kernel socket dump works and keeps loopback connections.
++// Closing real sockets needs CAP_NET_ADMIN, so that part runs in the sealed IKEv2 integration test.
++
++#include <arpa/inet.h>
++#include <netinet/in.h>
++#include <string.h>
++#include <sys/socket.h>
++#include <unistd.h>
++
++#include <cstdio>
++#include <initializer_list>
++
++#include "../close_tcp_connections.h"
++
++using namespace CloseTcpConnections;
++
++namespace
++{
++
++int g_failures = 0;
++
++void check(bool ok, const char *expr, int line)
++{
++    if (!ok) {
++        ++g_failures;
++        fprintf(stderr, "FAILED line %d: %s\n", line, expr);
++    }
++}
++
++#define VERIFY(expr) check(!!(expr), #expr, __LINE__)
++
++SocketInfo to(const char *addr)
++{
++    SocketInfo s;
++    if (inet_pton(AF_INET, addr, s.remote) == 1) {
++        s.family = AF_INET;
++    } else {
++        s.family = AF_INET6;
++        inet_pton(AF_INET6, addr, s.remote);
++    }
++    return s;
++}
++
++bool local(const char *addr)
++{
++    const SocketInfo s = to(addr);
++    return isLocalAddress(s.family, s.remote);
++}
++
++bool loopback(const char *addr)
++{
++    const SocketInfo s = to(addr);
++    return isLoopbackAddress(s.family, s.remote);
++}
++
++void testAddresses()
++{
++    for (const char *a : {"10.0.0.1", "10.255.255.255", "172.16.0.1", "172.31.255.254", "192.168.1.1",
++                          "169.254.10.10", "224.0.0.251", "239.255.255.250", "fe80::1", "fd00::1",
++                          "fc12:3456::1", "ff02::fb", "::ffff:192.168.0.10"}) {
++        if (!local(a)) {
++            fprintf(stderr, "not local: %s\n", a);
++        }
++        VERIFY(local(a));
++    }
++    for (const char *a : {"8.8.8.8", "172.15.255.255", "172.32.0.1", "192.169.0.1", "11.0.0.1", "100.64.0.1",
++                          "2001:4860:4860::8888", "fec0::1", "::ffff:8.8.8.8", "240.0.0.1"}) {
++        if (local(a)) {
++            fprintf(stderr, "local: %s\n", a);
++        }
++        VERIFY(!local(a));
++    }
++    VERIFY(loopback("127.0.0.1"));
++    VERIFY(loopback("127.200.1.1"));
++    VERIFY(loopback("::1"));
++    VERIFY(loopback("::ffff:127.0.0.1"));
++    VERIFY(!loopback("128.0.0.1"));
++    VERIFY(!loopback("::2"));
++}
++
++void testPolicy()
++{
++    Options opt;
++
++    // Internet connections are closed, loopback ones never.
++    VERIFY(shouldClose(to("8.8.8.8"), opt));
++    VERIFY(shouldClose(to("2001:4860:4860::8888"), opt));
++    VERIFY(!shouldClose(to("127.0.0.1"), opt));
++    VERIFY(!shouldClose(to("::1"), opt));
++
++    // LAN connections are closed unless LAN traffic is allowed.
++    VERIFY(shouldClose(to("192.168.1.10"), opt));
++    opt.keepLocalSockets = true;
++    VERIFY(!shouldClose(to("192.168.1.10"), opt));
++    VERIFY(!shouldClose(to("fe80::1"), opt));
++    VERIFY(shouldClose(to("8.8.8.8"), opt));
++    opt.keepLocalSockets = false;
++
++    // Listening sockets are never closed.
++    SocketInfo s = to("8.8.8.8");
++    s.listening = true;
++    VERIFY(!shouldClose(s, opt));
++
++    // The app's own connections (engine, OpenVPN over TCP, proxies) are kept, its DNS proxy's are not.
++    s = to("8.8.8.8");
++    s.ownedByApp = true;
++    VERIFY(!shouldClose(s, opt));
++    s.ownedByCtrld = true;
++    VERIFY(shouldClose(s, opt));
++    // ...but a DNS proxy connection to the LAN is kept when LAN traffic is allowed.
++    s = to("192.168.1.1");
++    s.ownedByApp = s.ownedByCtrld = true;
++    opt.keepLocalSockets = true;
++    VERIFY(!shouldClose(s, opt));
++    opt.keepLocalSockets = false;
++
++    // Exclusive split tunneling: the listed apps bypass the VPN and keep their connections.
++    opt.splitTunnelingActive = true;
++    opt.splitTunnelingExclude = true;
++    s = to("8.8.8.8");
++    s.inSplitTunnelGroup = true;
++    VERIFY(!shouldClose(s, opt));
++    VERIFY(shouldClose(to("8.8.8.8"), opt));
++
++    // Inclusive split tunneling: only the listed apps use the VPN, so only theirs are closed.
++    opt.splitTunnelingExclude = false;
++    VERIFY(shouldClose(s, opt));
++    VERIFY(!shouldClose(to("8.8.8.8"), opt));
++
++    // Split tunneling settings don't matter while it is off.
++    opt.splitTunnelingActive = false;
++    VERIFY(shouldClose(to("8.8.8.8"), opt));
++    VERIFY(shouldClose(s, opt));
++}
++
++// A loopback connection must show up in the dump and survive.
++void testLiveLoopback()
++{
++    const int srv = socket(AF_INET, SOCK_STREAM, 0);
++    sockaddr_in addr;
++    memset(&addr, 0, sizeof(addr));
++    addr.sin_family = AF_INET;
++    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
++    socklen_t len = sizeof(addr);
++    VERIFY(srv >= 0);
++    VERIFY(bind(srv, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) == 0);
++    VERIFY(listen(srv, 1) == 0);
++    VERIFY(getsockname(srv, reinterpret_cast<sockaddr *>(&addr), &len) == 0);
++    const int cli = socket(AF_INET, SOCK_STREAM, 0);
++    VERIFY(connect(cli, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) == 0);
++    const int acc = accept(srv, nullptr, nullptr);
++    VERIFY(acc >= 0);
++
++    // The strictest settings (LAN not allowed, no split tunneling), as a dry run: the test must never
++    // close the connections of the machine or container it runs on.
++    Options opt;
++    opt.dryRun = true;
++    const Result r = closeAllTcpConnections(opt);
++    VERIFY(r.kept >= 2);  // both ends of the loopback connection were seen and kept
++    VERIFY(r.failed == 0);
++
++    char c = 'x';
++    VERIFY(send(cli, &c, 1, 0) == 1);
++    VERIFY(recv(acc, &c, 1, 0) == 1);
++
++    close(acc);
++    close(cli);
++    close(srv);
++}
++
++}  // namespace
++
++int main()
++{
++    testAddresses();
++    testPolicy();
++    testLiveLoopback();
++    if (g_failures == 0) {
++        printf("closetcpconnections.test: all tests passed\n");
++        return 0;
++    }
++    printf("closetcpconnections.test: %d failure(s)\n", g_failures);
++    return 1;
++}
+diff --git a/tools/linux-ikev2-tests/build_controller_itest.sh b/tools/linux-ikev2-tests/build_controller_itest.sh
+index ac306e4..6925961 100755
+--- a/tools/linux-ikev2-tests/build_controller_itest.sh
++++ b/tools/linux-ikev2-tests/build_controller_itest.sh
+@@ -10,7 +10,7 @@ g++ -std=c++17 -O1 -g -Wall -Wno-deprecated-declarations -Wno-cpp -Wno-unused-fu
+   ${ITEST_DIR:-/w/itest}/controller_itest.cpp \
+   $SRC/helper/linux/ikev2/ikev2_config.cpp $SRC/helper/linux/ikev2/ikev2_controller.cpp \
+   $SRC/helper/linux/ikev2/vici_client.cpp $SRC/helper/linux/ikev2/vici_message.cpp \
+-  $SRC/helper/linux/utils.cpp $SRC/helper/common/io_posix.cpp $SRC/helper/common/spawn_posix.cpp \
++  $SRC/helper/linux/utils.cpp $SRC/helper/linux/close_tcp_connections.cpp $SRC/helper/common/io_posix.cpp $SRC/helper/common/spawn_posix.cpp \
+   $SRC/helper/common/validation_posix.cpp $SRC/client/client-common/types/ipaddress.cpp \
+   -L$V/lib -lspdlog -lfmt -lskyr-url -lpthread -o ${OUT:-/w/testbin}/controller_itest
+ echo BUILT
+diff --git a/tools/linux-ikev2-tests/controller_itest.cpp b/tools/linux-ikev2-tests/controller_itest.cpp
+index d81acfa..aa6ff9a 100644
+--- a/tools/linux-ikev2-tests/controller_itest.cpp
++++ b/tools/linux-ikev2-tests/controller_itest.cpp
+@@ -4,12 +4,15 @@
+ //
+ // usage: controller_itest <expect: ok|auth|cert> <remoteId> <serverIp> <user> <password>
+ 
++#include <arpa/inet.h>
+ #include <chrono>
++#include <cerrno>
+ #include <cstdio>
+ #include <cstdlib>
+ #include <string>
+ #include <cstring>
+ #include <grp.h>
++#include <netinet/in.h>
+ #include <sys/socket.h>
+ #include <sys/stat.h>
+ #include <sys/un.h>
+@@ -19,6 +22,7 @@
+ #include <vector>
+ #include <spdlog/spdlog.h>
+ 
++#include "close_tcp_connections.h"
+ #include "ikev2/ikev2_controller.h"
+ 
+ static int g_failures = 0;
+@@ -161,6 +165,47 @@ static Ikev2ServiceState pollState(Ikev2Controller &ctl, Ikev2ErrorCode &err)
+     return state;
+ }
+ 
++// A connected TCP pair to addr (client end, accepted end). Used by the Terminate Sockets scenario.
++static bool tcpPair(const char *addr, int &cli, int &acc)
++{
++    sockaddr_in sa;
++    memset(&sa, 0, sizeof(sa));
++    sa.sin_family = AF_INET;
++    inet_pton(AF_INET, addr, &sa.sin_addr);
++    socklen_t len = sizeof(sa);
++    const int srv = socket(AF_INET, SOCK_STREAM, 0);
++    cli = acc = -1;
++    if (srv < 0 || bind(srv, reinterpret_cast<sockaddr *>(&sa), sizeof(sa)) != 0 || listen(srv, 1) != 0 ||
++        getsockname(srv, reinterpret_cast<sockaddr *>(&sa), &len) != 0) {
++        return false;
++    }
++    cli = socket(AF_INET, SOCK_STREAM, 0);
++    const bool ok = cli >= 0 && connect(cli, reinterpret_cast<sockaddr *>(&sa), sizeof(sa)) == 0 &&
++                    (acc = accept(srv, nullptr, nullptr)) >= 0;
++    close(srv);
++    return ok;
++}
++
++// Whether a TCP pair still carries data both ways.
++static bool tcpAlive(int cli, int acc)
++{
++    char c = 'x';
++    return send(cli, &c, 1, MSG_NOSIGNAL) == 1 && recv(acc, &c, 1, 0) == 1 &&
++           send(acc, &c, 1, MSG_NOSIGNAL) == 1 && recv(cli, &c, 1, 0) == 1;
++}
++
++// Whether the kernel aborted the socket (Terminate Sockets): the application sees ECONNABORTED.
++static bool tcpAborted(int fd)
++{
++    int err = 0;
++    socklen_t len = sizeof(err);
++    getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &len);
++    char c = 'x';
++    const bool sendFails = send(fd, &c, 1, MSG_NOSIGNAL) < 0;
++    printf("socket %d: SO_ERROR=%d (%s), send %s\n", fd, err, strerror(err), sendFails ? "fails" : "works");
++    return sendFails && (err == ECONNABORTED || errno == ECONNABORTED || errno == EPIPE);
++}
++
+ // Hostile and lifecycle scenarios. All of them check that no plaintext reaches the physical link.
+ static int scenarioTest(const std::string &scenario, char **argv)
+ {
+@@ -281,6 +326,31 @@ static int scenarioTest(const std::string &scenario, char **argv)
+         sh("nsenter -t $(cat /tmp/srv.pid) -n nft reset counters table netdev leak >/dev/null");
+         VERIFY(sh("ping -c 2 -W 2 10.250.0.1"));
+         std::this_thread::sleep_for(std::chrono::seconds(3));
++    } else if (scenario == "sockets") {
++        // Terminate Sockets: once the tunnel is up, connections opened before it are closed. A LAN
++        // connection (to the client's own link address, 10.99.0.2) is kept when LAN traffic is
++        // allowed and closed when it isn't; loopback connections are always kept.
++        int lanCli, lanAcc, loCli, loAcc;
++        VERIFY(tcpPair("10.99.0.2", lanCli, lanAcc));
++        VERIFY(tcpPair("127.0.0.1", loCli, loAcc));
++        CloseTcpConnections::Options opt;
++        opt.keepLocalSockets = true;
++        CloseTcpConnections::Result r = CloseTcpConnections::closeAllTcpConnections(opt);
++        VERIFY(!r.unsupported && r.failed == 0);
++        VERIFY(tcpAlive(lanCli, lanAcc));
++        VERIFY(tcpAlive(loCli, loAcc));
++        opt.keepLocalSockets = false;
++        r = CloseTcpConnections::closeAllTcpConnections(opt);
++        printf("terminate sockets: closed %d, kept %d, failed %d, unsupported %d\n", r.closed, r.kept, r.failed, r.unsupported);
++        VERIFY(!r.unsupported && r.failed == 0 && r.closed >= 2);
++        VERIFY(tcpAborted(lanCli));
++        VERIFY(tcpAborted(lanAcc));
++        VERIFY(tcpAlive(loCli, loAcc));
++        VERIFY(pollState(ctl, err) == kIkev2StateConnected);  // the tunnel itself is untouched
++        VERIFY(sh("ping -c 2 -W 2 10.250.0.1"));
++        for (int fd : {lanCli, lanAcc, loCli, loAcc}) {
++            close(fd);
++        }
+     }
+ 
+     // Plaintext to the tunnelled destinations never reached the wire, while the tunnel was up and while
+diff --git a/tools/linux-ikev2-tests/run_controller_itest.sh b/tools/linux-ikev2-tests/run_controller_itest.sh
+index 5eebd23..dc9a444 100755
+--- a/tools/linux-ikev2-tests/run_controller_itest.sh
++++ b/tools/linux-ikev2-tests/run_controller_itest.sh
+@@ -195,6 +195,7 @@ run charonkill charonkill test-001.example.com 10.99.0.1 testuser testpass
+ run rekey  rekey  rekey-001.example.com   10.99.0.1 testuser testpass
+ run dpd    dpd    test-001.example.com    10.99.0.1 testuser testpass
+ run dnsfail dnsfail test-001.example.com  10.99.0.1 testuser testpass
++run sockets sockets test-001.example.com  10.99.0.1 testuser testpass
+ run special ok    test-001.example.com    10.99.0.1 special 'p@$$ w0rd"'"'"';{}\'
+ 
+ for f in ok auth cert idr crash dpd rekey; do
+diff --git a/tools/linux-ikev2-tests/run_unit_tests.sh b/tools/linux-ikev2-tests/run_unit_tests.sh
+index 890aae3..7e1b081 100755
+--- a/tools/linux-ikev2-tests/run_unit_tests.sh
++++ b/tools/linux-ikev2-tests/run_unit_tests.sh
+@@ -11,5 +11,5 @@ for t in *.test; do
+     fi
+ done
+ echo "unit tests: $pass passed, $fail failed ${failed[*]}"
+-grep -h "Totals\|all tests passed" /tmp/ikev2*.log
++grep -h "Totals\|all tests passed" /tmp/ikev2*.log /tmp/closetcp*.log
+ [ $fail -eq 0 ]

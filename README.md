@@ -132,7 +132,7 @@ themselves run offline).
 ```bash
 git clone https://github.com/linxen-labs-extra/windscribe_extra_linux.git
 cd windscribe_extra_linux
-WORKSPACE=$PWD/work ./scripts/ci-build.sh v2.25.8
+WORKSPACE=$PWD/work ./scripts/ci-build.sh v2.26.5
 ```
 
 The package lands in `work/out/`. Exact versions, steps and caveats are in [docs/BUILDING.md](docs/BUILDING.md).

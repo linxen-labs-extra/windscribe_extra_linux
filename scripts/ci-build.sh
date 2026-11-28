@@ -2,7 +2,7 @@
 # Reproduces the custom Windscribe IKEv2 .deb from a fresh upstream checkout, then runs the unit tests and
 # the sealed IKEv2 leak/safety tests. Meant for a CI runner with Docker (e.g. GitHub Actions ubuntu-latest).
 #
-#   scripts/ci-build.sh [UPSTREAM_TAG]        default tag: v2.25.8 (the base the patches were made on)
+#   scripts/ci-build.sh [UPSTREAM_TAG]        default tag: v2.26.5 (the base the patches were made on)
 #
 # Environment:
 #   WORKSPACE   where to check out and build (default: ./work). ~25 GB free space recommended.
@@ -10,7 +10,7 @@
 # Output: $WORKSPACE/out/windscribe_<version>_amd64.deb (+ SHA256SUMS), logs in $WORKSPACE/logs/.
 set -euo pipefail
 
-TAG="${1:-v2.25.8}"
+TAG="${1:-v2.26.5}"
 EXPORT="$(cd "$(dirname "$0")/.." && pwd)"
 W="$(mkdir -p "${WORKSPACE:-$PWD/work}" && cd "${WORKSPACE:-$PWD/work}" && pwd)"
 LOGS="$W/logs"
@@ -44,8 +44,13 @@ inb() {
 step "vcpkg"
 inb "/w/ws-vcpkg-registry/install-vcpkg/vcpkg_install.sh /w/vcpkg" > "$LOGS/03-vcpkg.log" 2>&1
 
-step "wstunnel dependency"
-inb "cd $W/Desktop-App/tools/deps && ./install_wstunnel" > "$LOGS/04-wstunnel.log" 2>&1
+# Up to v2.25 wstunnel had its own installer; from v2.26 it comes from vcpkg with the other libraries.
+if [ -x "$W/Desktop-App/tools/deps/install_wstunnel" ]; then
+    step "wstunnel dependency"
+    inb "cd $W/Desktop-App/tools/deps && ./install_wstunnel" > "$LOGS/04-wstunnel.log" 2>&1
+else
+    step "wstunnel dependency: provided by vcpkg in this version"
+fi
 
 step "Build (build_all --dev-mode --build-tests)"
 inb "cd $W/Desktop-App/tools && ./build_all --dev-mode --build-tests" > "$LOGS/05-build.log" 2>&1
@@ -66,7 +71,8 @@ TEST_LIBS=$( { find "$W" -name 'lib*.so*' -not -path '*/debug/*' -not -path '*/b
 echo "test library path: ${TEST_LIBS:-(none found)}"
 docker run --rm --network none --user "$(id -u):$(id -g)" -e HOME=/tmp -e LD_LIBRARY_PATH="$TEST_LIBS" \
     -v "$W:/w" -v "$W:$W" ws-builder-go125 \
-    bash "$T/run_unit_tests.sh" "$W/Desktop-App/build" </dev/null 2>&1 | tee "$LOGS/06-unit-tests.log" | tail -3
+    bash "$T/run_unit_tests.sh" "$W/Desktop-App/build" </dev/null 2>&1 | tee "$LOGS/06-unit-tests.log" \
+    | grep -E "^=== |FAILED|SKIPPED|unit tests:|Totals|all tests passed"
 
 step "IKEv2 leak/safety tests (sealed: --network none, own network namespaces)"
 inb "SRC=$W/Desktop-App/src ITEST_DIR=$T OUT=/w/testbin bash $T/build_controller_itest.sh" > "$LOGS/07-itest-build.log" 2>&1

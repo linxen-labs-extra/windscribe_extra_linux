@@ -1,7 +1,7 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From 00abece9851c73318d49e2f51ea0fa4f006b4d33 Mon Sep 17 00:00:00 2001
 From: "Windscribe Fork (local)" <fork@localhost>
 Date: Fri, 27 Nov 2026 17:44:11 -0500
-Subject: [PATCH 5/7] IKEv2 (Linux): adversarial review fixes
+Subject: [PATCH 5/8] IKEv2 (Linux): adversarial review fixes
 
 - DNS fails closed: configureNetwork refuses to bring the tunnel up with
   no DNS servers, no DNS manager script, or a failing DNS script, and the
@@ -69,10 +69,10 @@ index 758e97ac..1981797f 100644
                  if (!helper_->configureIkev2Network(dns)) {
                      qCCritical(LOG_IKEV2) << "Failed to configure routes/DNS for the IKEv2 tunnel";
 diff --git a/src/helper/linux/firewallcontroller.cpp b/src/helper/linux/firewallcontroller.cpp
-index 984eb38a..2113f084 100644
+index d81039aa..da9c4045 100644
 --- a/src/helper/linux/firewallcontroller.cpp
 +++ b/src/helper/linux/firewallcontroller.cpp
-@@ -108,7 +108,8 @@ std::string FirewallController::buildFirewallRules(const FirewallConfig &config,
+@@ -109,7 +109,8 @@ std::string FirewallController::buildFirewallRules(const FirewallConfig &config,
          // This is necessary because wg packets have uid/gid of the app that created the packet, not wg itself.
          out("ip daddr " + ip + "/32 meta mark " + std::to_string(marks::kWireGuardFwMark) + " accept");
          out("ip daddr " + ip + "/32 meta mark " + std::to_string(marks::kOpenVpnFwMark) + " accept");
@@ -264,7 +264,7 @@ index 24d83c69..8233c670 100644
      std::mutex mutex_;
      ikev2::DaemonPaths paths_;
 diff --git a/src/helper/linux/tests/ikev2config.test.cpp b/src/helper/linux/tests/ikev2config.test.cpp
-index 2873c81a..3c3550bb 100644
+index 44cdfa99..2ce898b2 100644
 --- a/src/helper/linux/tests/ikev2config.test.cpp
 +++ b/src/helper/linux/tests/ikev2config.test.cpp
 @@ -357,6 +357,30 @@ void testUndoState()
@@ -307,7 +307,7 @@ index 2873c81a..3c3550bb 100644
      if (g_failures == 0) {
          printf("ikev2config.test: all tests passed\n");
 diff --git a/src/installer/gui/linux/debian_package/DEBIAN/postinst b/src/installer/gui/linux/debian_package/DEBIAN/postinst
-index cea36033..caca5b86 100755
+index f5c4fa74..2b7a98d1 100755
 --- a/src/installer/gui/linux/debian_package/DEBIAN/postinst
 +++ b/src/installer/gui/linux/debian_package/DEBIAN/postinst
 @@ -6,6 +6,8 @@
@@ -686,3 +686,6 @@ index e81c7c8a..5eebd23c 100755
      echo "---- client charon log: $f ----"; grep -v "loaded certificate" $WORK/client-$f.log || true
  done
  echo "---- responder log ----"; cat $WORK/srv/charon.log
+-- 
+2.43.0
+

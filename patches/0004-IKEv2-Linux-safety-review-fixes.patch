@@ -1,7 +1,7 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From aefdb19b1ffa4268690b418d80a41d55c75d93f5 Mon Sep 17 00:00:00 2001
 From: "Windscribe Fork (local)" <fork@localhost>
 Date: Fri, 27 Nov 2026 17:16:05 -0500
-Subject: [PATCH 4/7] IKEv2 (Linux): safety review fixes
+Subject: [PATCH 4/8] IKEv2 (Linux): safety review fixes
 
 - Crash/uninstall cleanup: persist what configureNetwork changed (routes,
   DNS) in a root-only state file and undo it in cleanupStale(); new
@@ -30,17 +30,17 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  src/helper/linux/ikev2/ikev2_config.h         |  13 ++
  src/helper/linux/ikev2/ikev2_controller.cpp   |  77 +++++++++++-
  src/helper/linux/ikev2/ikev2_controller.h     |   8 +-
- src/helper/linux/main.cpp                     |   7 ++
+ src/helper/linux/main.cpp                     |  10 +-
  src/helper/linux/process_command.cpp          |   6 +
  src/helper/linux/tests/ikev2config.test.cpp   |  36 ++++++
- .../gui/linux/debian_package/DEBIAN/prerm     |   3 +
+ .../gui/linux/debian_package/DEBIAN/prerm     |   5 +
  .../systemd/system/windscribe-helper.service  |   4 +
  tools/linux-ikev2-tests/Dockerfile.host-like  |   2 +-
  tools/linux-ikev2-tests/Dockerfile.jammy      |   2 +-
  tools/linux-ikev2-tests/controller_itest.cpp  | 119 +++++++++++++++++-
  tools/linux-ikev2-tests/killswitch_check.sh   |  30 +++++
  .../linux-ikev2-tests/run_controller_itest.sh |  11 +-
- 16 files changed, 410 insertions(+), 9 deletions(-)
+ 16 files changed, 414 insertions(+), 10 deletions(-)
  create mode 100755 tools/linux-ikev2-tests/killswitch_check.sh
 
 diff --git a/cmake/packaging_linux.cmake b/cmake/packaging_linux.cmake
@@ -383,12 +383,27 @@ index d84adf9a..24d83c69 100644
      std::mutex mutex_;
      ikev2::DaemonPaths paths_;
 diff --git a/src/helper/linux/main.cpp b/src/helper/linux/main.cpp
-index ec0af64f..68bfb327 100644
+index b576dcc8..13f73f37 100644
 --- a/src/helper/linux/main.cpp
 +++ b/src/helper/linux/main.cpp
-@@ -66,6 +66,13 @@ int main(int argc, const char *argv[])
-         return EXIT_SUCCESS;
-     }
+@@ -1,4 +1,5 @@
+ #include <stdlib.h>
++#include <string.h>
+ #include <syslog.h>
+ #include <signal.h>
+ #include <spdlog/spdlog.h>
+@@ -17,7 +18,7 @@ void handler_sigterm(int signum)
+     exit(0);
+ }
+ 
+-int main()
++int main(int argc, char *argv[])
+ {
+     // Pin before anything can spawn a child: commands we run as root are found through PATH, and
+     // outside systemd the unit's Environment=PATH does not apply.
+@@ -60,6 +61,13 @@ int main()
+     spdlog::info("Debug build");
+ #endif
  
 +    // Package removal (prerm): undo whatever an IKEv2 tunnel left behind (DNS, routes, interface,
 +    // charon), since no helper will start again to do it.
@@ -401,20 +416,20 @@ index ec0af64f..68bfb327 100644
      // interface must not outlive it.
      Ikev2Controller::instance().cleanupStale();
 diff --git a/src/helper/linux/process_command.cpp b/src/helper/linux/process_command.cpp
-index 6d80e428..14115186 100644
+index b11b7e42..44a51b82 100644
 --- a/src/helper/linux/process_command.cpp
 +++ b/src/helper/linux/process_command.cpp
-@@ -158,6 +158,9 @@ std::string changeMtu(const std::string &pars)
- 
+@@ -165,6 +165,9 @@ std::string changeMtu(const std::string &pars)
  std::string executeOpenVPN(const std::string &pars, uid_t clientUid)
  {
+     WS_DEBUG_TRACE_SCOPE("executeOpenVPN");
 +    // A leftover IKEv2 tunnel (0/1 + 128/1 into its interface) would capture OpenVPN's traffic.
 +    Ikev2Controller::instance().stopIfActive();
 +
      std::string config, httpProxy, socksProxy;
      unsigned int httpPort, socksPort;
      CmdDnsManager dnsManager;
-@@ -292,6 +295,9 @@ std::string startWireGuard(const std::string &pars)
+@@ -271,6 +274,9 @@ std::string startWireGuard(const std::string &pars)
      bool isAmneziaWG = false;
      bool verboseLogging = false;
      deserializePars(pars, isAmneziaWG, verboseLogging);
@@ -425,7 +440,7 @@ index 6d80e428..14115186 100644
      return serializeResult(success);
  }
 diff --git a/src/helper/linux/tests/ikev2config.test.cpp b/src/helper/linux/tests/ikev2config.test.cpp
-index 0f56c442..2873c81a 100644
+index 0f56c442..44cdfa99 100644
 --- a/src/helper/linux/tests/ikev2config.test.cpp
 +++ b/src/helper/linux/tests/ikev2config.test.cpp
 @@ -197,6 +197,9 @@ void testLoadConn()
@@ -486,18 +501,20 @@ index 0f56c442..2873c81a 100644
      if (g_failures == 0) {
          printf("ikev2config.test: all tests passed\n");
 diff --git a/src/installer/gui/linux/debian_package/DEBIAN/prerm b/src/installer/gui/linux/debian_package/DEBIAN/prerm
-index ea251b69..64b5c145 100755
+index 2835dee1..9cca1211 100755
 --- a/src/installer/gui/linux/debian_package/DEBIAN/prerm
 +++ b/src/installer/gui/linux/debian_package/DEBIAN/prerm
-@@ -4,6 +4,7 @@ systemctl stop windscribe-helper || true
+@@ -2,6 +2,9 @@
+ 
+ systemctl stop windscribe-helper || true
  systemctl disable windscribe-helper || true
- if [ -x /opt/windscribe/helper ]; then
-     /opt/windscribe/helper --reset-mac-addresses || true
++if [ -x /opt/windscribe/helper ]; then
 +    /opt/windscribe/helper --cleanup-ikev2 || true
- fi
++fi
  
  if [ $1 != "upgrade" ]; then
-@@ -15,4 +16,6 @@ if [ $1 != "upgrade" ]; then
+     killall -q Windscribe || true
+@@ -12,4 +15,6 @@ if [ $1 != "upgrade" ]; then
      rm -rf /var/lib/windscribe
      rm -rf /etc/windscribe
      rm -f /usr/bin/windscribe-cli
@@ -777,3 +794,6 @@ index 7a12c6e6..e81c7c8a 100755
      echo "---- client charon log: $f ----"; grep -v "loaded certificate" $WORK/client-$f.log || true
  done
  echo "---- responder log ----"; cat $WORK/srv/charon.log
+-- 
+2.43.0
+

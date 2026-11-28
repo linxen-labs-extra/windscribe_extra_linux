@@ -7,12 +7,17 @@ All notable changes to this project are documented here. The format follows
 ## Unreleased
 
 ### Changed
+- Based on Windscribe **v2.26.5** (package `2.26.4-ikev2.5`, because upstream's v2.26.5 tag still reports version 2.26.4). The patches were rebased; new patch 0008 adds the
+  `wsikev2` interface to v2.26's NetworkManager drop-in and route-event filter.
 - The repository moved to `linxen-labs-extra/windscribe_extra_linux`. The in-app update notice points to the new address.
 - Repository reorganised for public use: README, license, contributing and security guides, issue and
   pull request templates, architecture and release docs.
 - Install instructions use `apt install ./…deb`, which also installs the strongSwan dependencies.
 
 ### Fixed
+- Unit tests that report "skipped" (exit code 77, as CTest does) are no longer counted as failures. v2.26's
+  nftables controller test skips itself in the sealed container, where user namespaces are not available.
+- The build no longer fails on v2.26: wstunnel's separate installer was removed upstream (it now comes from vcpkg).
 - Build-failure issues could not be created after the move to an organization, because the workflow
   tried to assign them to the organization account.
 

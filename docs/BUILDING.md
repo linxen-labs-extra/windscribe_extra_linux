@@ -1,12 +1,12 @@
 # Building from source
 
-Everything needed to rebuild the `.deb` (currently **2.25.8-ikev2.5**) and rerun all tests from a
+Everything needed to rebuild the `.deb` (currently **2.26.5-ikev2.5**) and rerun all tests from a
 fresh upstream checkout. Contains no secrets, credentials or personal data.
 
 ## Contents
 | Path | What |
 |---|---|
-| `patches/0001…0007-*.patch` | `git format-patch v2.25.8..ikev2` — apply in order with `git am -3` on top of upstream tag `v2.25.8` |
+| `patches/0001…0007-*.patch` | `git format-patch v2.26.5..ikev2` — apply in order with `git am -3` on top of upstream tag `v2.26.5` (0008 adds the IKEv2 interface to the NetworkManager drop-in and route filter that 2.26 introduced) |
 | `docker/Dockerfile.builder-go125` | Go 1.25.14 overlay for the upstream builder image (`--build-arg BASE=<upstream image>`) |
 | `docker/Dockerfile.host-like` | Test image: `ubuntu:26.10` + strongSwan 6.0.7 (`charon-systemd`) |
 | `docker/Dockerfile.jammy` | Test image: `ubuntu:22.04` + strongSwan 5.9.5 (plain `charon` and `charon-systemd`) |
@@ -15,15 +15,15 @@ fresh upstream checkout. Contains no secrets, credentials or personal data.
 
 ## One command
 ```bash
-WORKSPACE=$PWD/work ./scripts/ci-build.sh v2.25.8
+WORKSPACE=$PWD/work ./scripts/ci-build.sh v2.26.5
 ```
-Result: `work/out/windscribe_2.25.8-ikev2.5_amd64.deb` + `SHA256SUMS`; logs in `work/logs/`. Exit code ≠ 0 if
+Result: `work/out/windscribe_2.26.5-ikev2.5_amd64.deb` + `SHA256SUMS`; logs in `work/logs/`. Exit code ≠ 0 if
 any patch, build step or test fails.
 
 ## Exact steps (what the script runs)
 ```bash
 git clone https://github.com/Windscribe/Desktop-App.git && cd Desktop-App
-git checkout -b ikev2 v2.25.8                       # commit 9376c39eedb5ae1c3442498019814d7c10271e80
+git checkout -b ikev2 v2.26.5                       # commit b3f0f96718074fb3ea23eff891358bc81b70390d
 git -c user.name=ci -c user.email=ci@localhost am -3 ../patches/*.patch
 git clone https://github.com/Windscribe/ws-vcpkg-registry.git ../ws-vcpkg-registry
 docker build --network host -t ws-builder .         # upstream Dockerfile: ubuntu:22.04, CMake 3.29.6, Go 1.22.5
@@ -43,7 +43,7 @@ docker run … ws-itest-jammy bash /it/run_controller_itest.sh   (CHARON=/usr/li
 ## Versions used for the current build
 | Item | Version |
 |---|---|
-| Upstream | Windscribe/Desktop-App tag `v2.25.8` (lightweight, unsigned tag) |
+| Upstream | Windscribe/Desktop-App tag `v2.26.5` (lightweight, unsigned tag) |
 | Builder base | `ubuntu:22.04` (upstream `Dockerfile`; digest at build time `sha256:b000e69a50ff940390233025e7a337fb8469b509e2334fa4d018ac30f3e18cdb`) |
 | Go | 1.25.14 (`a21ae5633a269bcd7e90cf767e48225633795e99d831742cbf3397064fee7712`) — **required**: upstream pins 1.22.5 but amneziawg-go needs ≥ 1.25 |
 | CMake | 3.29.6 in the image; vcpkg additionally downloads CMake 4.4.3 for itself |

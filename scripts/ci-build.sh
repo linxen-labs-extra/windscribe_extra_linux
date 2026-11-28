@@ -2,7 +2,7 @@
 # Reproduces the custom Windscribe IKEv2 .deb from a fresh upstream checkout, then runs the unit tests and
 # the sealed IKEv2 leak/safety tests. Meant for a CI runner with Docker (e.g. GitHub Actions ubuntu-latest).
 #
-#   scripts/ci-build.sh [UPSTREAM_TAG]        default tag: v2.25.8 (the base the patches were made on)
+#   scripts/ci-build.sh [UPSTREAM_TAG]        default tag: v2.26.5 (the base the patches were made on)
 #
 # Environment:
 #   WORKSPACE   where to check out and build (default: ./work). ~25 GB free space recommended.
@@ -10,7 +10,7 @@
 # Output: $WORKSPACE/out/windscribe_<version>_amd64.deb (+ SHA256SUMS), logs in $WORKSPACE/logs/.
 set -euo pipefail
 
-TAG="${1:-v2.25.8}"
+TAG="${1:-v2.26.5}"
 EXPORT="$(cd "$(dirname "$0")/.." && pwd)"
 W="$(mkdir -p "${WORKSPACE:-$PWD/work}" && cd "${WORKSPACE:-$PWD/work}" && pwd)"
 LOGS="$W/logs"

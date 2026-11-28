@@ -1,7 +1,7 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From 9047ad122416cce3faf5286e3e76163747b8ef48 Mon Sep 17 00:00:00 2001
 From: "Windscribe Fork (local)" <fork@localhost>
 Date: Fri, 27 Nov 2026 16:52:57 -0500
-Subject: [PATCH 2/7] IKEv2 (Linux): fix DNS capture, failure classification,
+Subject: [PATCH 2/8] IKEv2 (Linux): fix DNS capture, failure classification,
  add tests
 
 - resolve plugin: point resolvconf at a private recorder script. Without
@@ -61,10 +61,10 @@ index 90c7a4d6..5aa16a19 100644
              qCCritical(LOG_IKEV2) << "Helper could not start the IKEv2 connection, error" << (int)startError;
          }
 diff --git a/src/client/engine/engine/connectionmanager/tests/connectionattemptstrategy.test.cpp b/src/client/engine/engine/connectionmanager/tests/connectionattemptstrategy.test.cpp
-index 7a15da70..a88ef5e8 100644
+index aaf76901..18c92b9d 100644
 --- a/src/client/engine/engine/connectionmanager/tests/connectionattemptstrategy.test.cpp
 +++ b/src/client/engine/engine/connectionmanager/tests/connectionattemptstrategy.test.cpp
-@@ -506,14 +506,9 @@ void TestConnectionAttemptStrategy::testFactoryManualWireguardSubstitutedToIkev2
+@@ -525,14 +525,9 @@ void TestConnectionAttemptStrategy::testFactoryManualWireguardSubstitutedToIkev2
  
      QVERIFY(!strategy->isAutomaticMode());
      const CurrentConnectionDescr descr = strategy->getCurrentConnectionSettings();
@@ -80,7 +80,7 @@ index 7a15da70..a88ef5e8 100644
  }
  
  void TestConnectionAttemptStrategy::testFactoryManualWireguardSubstitutionSkipsIkev2UnderLockdown()
-@@ -689,13 +684,8 @@ void TestConnectionAttemptStrategy::testFactoryManualWireguardSubstitutionEmptyP
+@@ -708,13 +703,8 @@ void TestConnectionAttemptStrategy::testFactoryManualWireguardSubstitutionEmptyP
  {
      auto li = makeLocationInfo();
      auto portMap = makePortMap({types::Protocol::WIREGUARD, types::Protocol::IKEV2, types::Protocol::OPENVPN_UDP});
@@ -95,7 +95,7 @@ index 7a15da70..a88ef5e8 100644
      ConnectionAttemptStrategyFactory factory;
      QScopedPointer<IConnectionAttemptStrategy> strategy(
 diff --git a/src/helper/common/io_posix.cpp b/src/helper/common/io_posix.cpp
-index d50a8b27..18448194 100644
+index 3bc7ac4c..2ef53784 100644
 --- a/src/helper/common/io_posix.cpp
 +++ b/src/helper/common/io_posix.cpp
 @@ -57,6 +57,39 @@ bool ensureRootOwnedFile(const std::string &path, int mode)
@@ -139,10 +139,10 @@ index d50a8b27..18448194 100644
  // Two overloads absorb the XSI-vs-GNU strerror_r() return-type split:
  //   XSI (macOS, POSIX):  int strerror_r(int, char *, size_t)   — writes buf, returns 0/errno
 diff --git a/src/helper/linux/firewallcontroller.cpp b/src/helper/linux/firewallcontroller.cpp
-index 170d2f3e..984eb38a 100644
+index 22d8ca75..d81039aa 100644
 --- a/src/helper/linux/firewallcontroller.cpp
 +++ b/src/helper/linux/firewallcontroller.cpp
-@@ -108,6 +108,7 @@ std::string FirewallController::buildFirewallRules(const FirewallConfig &config,
+@@ -109,6 +109,7 @@ std::string FirewallController::buildFirewallRules(const FirewallConfig &config,
          // This is necessary because wg packets have uid/gid of the app that created the packet, not wg itself.
          out("ip daddr " + ip + "/32 meta mark " + std::to_string(marks::kWireGuardFwMark) + " accept");
          out("ip daddr " + ip + "/32 meta mark " + std::to_string(marks::kOpenVpnFwMark) + " accept");
@@ -910,3 +910,6 @@ index 00000000..55bf98fc
 +    printf(g_failures == 0 ? "VICI ITEST PASSED\n" : "VICI ITEST FAILED (%d)\n", g_failures);
 +    return g_failures == 0 ? 0 : 1;
 +}
+-- 
+2.43.0
+

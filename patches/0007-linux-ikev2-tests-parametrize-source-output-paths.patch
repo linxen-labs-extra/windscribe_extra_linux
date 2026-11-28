@@ -1,7 +1,7 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From af70233ebc8d384cb32375bc5175effb93cd4487 Mon Sep 17 00:00:00 2001
 From: "Windscribe Fork (local)" <fork@localhost>
 Date: Fri, 27 Nov 2026 18:00:17 -0500
-Subject: [PATCH 7/7] linux-ikev2-tests: parametrize source/output paths
+Subject: [PATCH 7/8] linux-ikev2-tests: parametrize source/output paths
 
 build_controller_itest.sh takes SRC, ITEST_DIR and OUT from the
 environment so CI can build the leak tests from any checkout; the Go
@@ -52,3 +52,6 @@ index 6b1edd4e..ac306e48 100755
 -  -L$V/lib -lspdlog -lfmt -lskyr-url -lpthread -o /w/testbin/controller_itest
 +  -L$V/lib -lspdlog -lfmt -lskyr-url -lpthread -o ${OUT:-/w/testbin}/controller_itest
  echo BUILT
+-- 
+2.43.0
+

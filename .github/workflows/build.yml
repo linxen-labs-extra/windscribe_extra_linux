@@ -120,14 +120,14 @@ jobs:
           gh label create build-failure --color B60205 --description "An automatic build failed" --force
           {
             echo "Windscribe **$TAG** is out, but the IKEv2 changes no longer fit it, so nothing was built."
-            echo "Your installed version keeps working. Send this issue's link to Claude and it will update the patches."
+            echo "Existing releases are not affected. The patches need to be updated for $TAG (see CONTRIBUTING.md)."
             echo
             echo '```'; cat conflict.txt; echo '```'
             echo
             echo "Run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
           } > body.md
           gh issue create --title "Build failed: $RELEASE (patches don't fit $TAG)" --label build-failure \
-            --assignee "${{ github.repository_owner }}" --body-file body.md
+            --body-file body.md
           exit 1
 
       - name: Decide
@@ -202,12 +202,17 @@ jobs:
             echo
             echo "**Install:** download \`$name\` below, then run:"
             echo '```'
-            echo "sudo dpkg -i ~/Downloads/$name"
+            echo "sudo apt install ~/Downloads/$name"
             echo '```'
-            echo "If the app offers to install an official update, say no: it would remove IKEv2."
+            echo "If the app offers to install an official update, decline it: it would remove IKEv2."
+            echo
+            echo "What changed: see the [changelog](${{ github.server_url }}/${{ github.repository }}/blob/${{ github.sha }}/CHANGELOG.md)."
+            echo "This is an unofficial build, not affiliated with Windscribe Limited."
             echo
             echo "**Tests (all run sealed off from any network):**"
             grep -E 'unit tests:|scenarios passed' summary.txt | sed 's/^/- /' || true
+            echo
+            echo "**Verify the download:** \`sha256sum -c SHA256SUMS --ignore-missing\`"
             echo
             echo "**SHA-256:**"
             echo '```'; cat work/out/SHA256SUMS; echo '```'
@@ -234,7 +239,7 @@ jobs:
           gh label create build-failure --color B60205 --description "An automatic build failed" --force || true
           {
             echo "The automatic build of Windscribe **$TAG** with IKEv2 failed, so nothing was published."
-            echo "Your installed version keeps working. Send this issue's link to Claude and it will fix it."
+            echo "Existing releases are not affected. See the log below and the full run for details."
             echo
             echo '```'; tail -40 summary.txt 2>/dev/null; echo '```'
             echo
@@ -242,5 +247,5 @@ jobs:
           } > body.md
           if [ -z "$(gh issue list --state open --label build-failure --search "$RELEASE in:title" --json number --jq '.[].number' 2>/dev/null)" ]; then
             gh issue create --title "Build failed: $RELEASE" --label build-failure \
-              --assignee "${{ github.repository_owner }}" --body-file body.md
+              --body-file body.md
           fi

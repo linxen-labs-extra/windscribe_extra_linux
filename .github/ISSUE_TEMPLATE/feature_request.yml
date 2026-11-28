@@ -1,0 +1,20 @@
+name: Feature request
+description: Suggest a Windows-app feature or an improvement for the Linux build
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What would you like?
+      description: Describe the feature, and how it works in the official Windows or macOS app if it exists there.
+    validations:
+      required: true
+  - type: textarea
+    id: why
+    attributes:
+      label: Why is it useful?
+  - type: textarea
+    id: notes
+    attributes:
+      label: Anything else
+      description: Links, screenshots, or ideas about how it could be done on Linux.

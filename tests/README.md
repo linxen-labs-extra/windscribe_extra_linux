@@ -1,8 +1,9 @@
-# Linux IKEv2 tests (custom build)
+# Linux IKEv2 tests
 
-Everything here runs in Docker containers started with `--network none`, so no test can reach
-or change the host network. Paths assume the workspace is `~/windscribe-fork` mounted at `/w`
-(see `~/windscribe-fork/run-in-builder.sh`).
+This folder is a reference copy of the test harness. The patches add the same files to the upstream
+tree under `tools/linux-ikev2-tests/`, and that copy is the one [`scripts/ci-build.sh`](../scripts/ci-build.sh)
+runs. Everything runs in Docker containers started with `--network none`, so no test can reach or change
+the host network. Paths assume the build workspace is mounted at `/w`, as `ci-build.sh` does.
 
 | What | How |
 |---|---|

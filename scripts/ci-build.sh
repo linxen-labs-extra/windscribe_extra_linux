@@ -57,7 +57,15 @@ cp "$DEB" "$W/out/windscribe_${VER}_amd64.deb"
 T="$W/Desktop-App/tools/linux-ikev2-tests"
 
 step "Unit tests (sealed: --network none)"
-docker run --rm --network none --user "$(id -u):$(id -g)" -e HOME=/tmp -v "$W:$W" ws-builder-go125 \
+# The test binaries link shared libraries from vcpkg (e.g. OpenSSL's libcrypto). Their run paths can point
+# at /w (where the builder sees the workspace), so mount the workspace there too, and also put every
+# directory that holds such a library on LD_LIBRARY_PATH.
+TEST_LIBS=$( { find "$W" -name 'lib*.so*' -not -path '*/debug/*' -not -path '*/buildtrees/*' \
+    -not -path '*/packages/*' -not -path "$W/.dockerhome/*" -not -path "$W/testbin/*" \
+    -printf '%h\n' 2>/dev/null || true; } | sort -u | paste -sd: -)
+echo "test library path: ${TEST_LIBS:-(none found)}"
+docker run --rm --network none --user "$(id -u):$(id -g)" -e HOME=/tmp -e LD_LIBRARY_PATH="$TEST_LIBS" \
+    -v "$W:/w" -v "$W:$W" ws-builder-go125 \
     bash "$T/run_unit_tests.sh" "$W/Desktop-App/build" </dev/null 2>&1 | tee "$LOGS/06-unit-tests.log" | tail -3
 
 step "IKEv2 leak/safety tests (sealed: --network none, own network namespaces)"

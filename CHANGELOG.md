@@ -7,7 +7,7 @@ All notable changes to this project are documented here. The format follows
 ## Unreleased
 
 ### Changed
-- Based on Windscribe **v2.26.5** (package `2.26.5-ikev2.5`). The patches were rebased; new patch 0008 adds the
+- Based on Windscribe **v2.26.5** (package `2.26.4-ikev2.5`, because upstream's v2.26.5 tag still reports version 2.26.4). The patches were rebased; new patch 0008 adds the
   `wsikev2` interface to v2.26's NetworkManager drop-in and route-event filter.
 - The repository moved to `linxen-labs-extra/windscribe_extra_linux`. The in-app update notice points to the new address.
 - Repository reorganised for public use: README, license, contributing and security guides, issue and

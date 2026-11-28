@@ -160,7 +160,7 @@ jobs:
         run: sudo modprobe -a xfrm_interface xfrm_user esp4 veth nf_tables || true
 
       - name: Restore the library build cache
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             work/.dockerhome/.cache/vcpkg

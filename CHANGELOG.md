@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## Unreleased
 
+## 2.26.4-ikev2.6 - 2026-11-28
+
 ### Added
 - **Terminate Sockets** on Linux, as in the Windows app (*Preferences → Connection*). When the tunnel
   comes up, TCP connections opened before it are closed, so they reconnect through the tunnel. Connections

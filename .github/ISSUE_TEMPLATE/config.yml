@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Report a security vulnerability
+    url: https://github.com/linxen-labs-extra/windscribe_extra_linux/security/advisories/new
+    about: Please report vulnerabilities privately, not as a public issue.
+  - name: Problems with the official Windscribe app or your account
+    url: https://windscribe.com/support
+    about: Issues that also happen in the official app, or with billing and accounts, go to Windscribe.

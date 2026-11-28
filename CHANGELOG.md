@@ -1,0 +1,59 @@
+# Changelog
+
+All notable changes to this project are documented here. The format follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Package versions are
+`<Windscribe version>-ikev2.<n>` (see [docs/RELEASING.md](docs/RELEASING.md)).
+
+## Unreleased
+
+### Changed
+- The repository moved to `linxen-labs-extra/windscribe_extra_linux`. The in-app update notice points to the new address.
+- Repository reorganised for public use: README, license, contributing and security guides, issue and
+  pull request templates, architecture and release docs.
+- Install instructions use `apt install ./…deb`, which also installs the strongSwan dependencies.
+
+### Fixed
+- Build-failure issues could not be created after the move to an organization, because the workflow
+  tried to assign them to the organization account.
+
+## 2.25.8-ikev2.5 - 2026-11-27
+
+### Changed
+- The in-app updater no longer installs official updates, which would remove IKEv2. The app shows where
+  to get updates of this build instead.
+- Builds and tests run on GitHub Actions from the official source.
+
+## 2.25.8-ikev2.4 - 2026-11-27
+
+### Fixed
+- DNS leak when the tunnel's DNS could not be applied: the connection is now refused.
+- Stale kernel XFRM state after a `charon` crash.
+- Package upgrade now reloads the systemd unit.
+
+### Security
+- Core dumps disabled for the helper and `charon`.
+- Narrower kill-switch exception for IKE/ESP.
+
+## 2.25.8-ikev2.3 - 2026-11-27
+
+### Fixed
+- Routes, DNS and the tunnel interface are cleaned up after a helper crash or package removal.
+- A stale `wsikev2` interface is removed before another protocol starts.
+
+### Security
+- IPv6 is blocked while IKEv2 is connected, even with the firewall off.
+- The `charon` log and VICI socket are readable by root only.
+- PFS is required on rekey.
+
+## 2.25.8-ikev2.2 - 2026-11-27
+
+### Fixed
+- The app treated its own `wsikev2` interface as a new network and reconnected with another protocol.
+- DNS capture and failure classification (wrong password, untrusted certificate, rejected identity).
+
+## 2.25.8 - 2026-11-27 (first IKEv2 build, no version suffix)
+
+### Added
+- IKEv2 on Linux, through a private strongSwan `charon` instance controlled over VICI, with an XFRM
+  interface, app-managed routes and DNS, and kill-switch support.
+- Unit tests and sealed end-to-end leak and safety tests (strongSwan 6.0 and 5.9).

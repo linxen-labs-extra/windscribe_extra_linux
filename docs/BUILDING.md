@@ -1,6 +1,6 @@
-# Windscribe Linux + IKEv2 — CI reproduction kit
+# Building from source
 
-Everything needed to rebuild the custom `.deb` (currently **2.25.8-ikev2.5**) and rerun all tests from a
+Everything needed to rebuild the `.deb` (currently **2.25.8-ikev2.5**) and rerun all tests from a
 fresh upstream checkout. Contains no secrets, credentials or personal data.
 
 ## Contents

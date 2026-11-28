@@ -1,0 +1,70 @@
+name: Bug report
+description: Something doesn't work in an IKEv2 build from this repository
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for the report. Please check that the problem is specific to this build: if it also happens
+        in the official Windscribe app, report it to Windscribe instead.
+
+        **Security problems (leaks, kill-switch bypass, privilege issues) must not be reported here.**
+        See [SECURITY.md](https://github.com/linxen-labs-extra/windscribe_extra_linux/blob/main/SECURITY.md).
+  - type: input
+    id: version
+    attributes:
+      label: Package version
+      description: Output of `dpkg-query -W windscribe`
+      placeholder: windscribe 2.25.8-ikev2.5
+    validations:
+      required: true
+  - type: input
+    id: distro
+    attributes:
+      label: Distribution
+      description: Output of `lsb_release -ds`, and your desktop if relevant
+      placeholder: Ubuntu 24.04.1 LTS, GNOME
+    validations:
+      required: true
+  - type: dropdown
+    id: protocol
+    attributes:
+      label: Protocol
+      options:
+        - IKEv2
+        - Another protocol (works in the official app, fails in this build)
+    validations:
+      required: true
+  - type: dropdown
+    id: firewall
+    attributes:
+      label: Firewall mode
+      options:
+        - Automatic
+        - Manual
+        - Always on
+        - Not sure
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you did, what you expected, and what happened instead.
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: |
+        Relevant lines from `sudo cat /var/log/windscribe/helper.log` and `sudo cat /run/charon.windscribe.log`.
+        Remove your username, IP addresses and anything personal first.
+      render: text
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Checks
+      options:
+        - label: I'm using the latest release from this repository.
+          required: true
+        - label: I removed personal information from the logs above.
+          required: true

@@ -71,7 +71,8 @@ TEST_LIBS=$( { find "$W" -name 'lib*.so*' -not -path '*/debug/*' -not -path '*/b
 echo "test library path: ${TEST_LIBS:-(none found)}"
 docker run --rm --network none --user "$(id -u):$(id -g)" -e HOME=/tmp -e LD_LIBRARY_PATH="$TEST_LIBS" \
     -v "$W:/w" -v "$W:$W" ws-builder-go125 \
-    bash "$T/run_unit_tests.sh" "$W/Desktop-App/build" </dev/null 2>&1 | tee "$LOGS/06-unit-tests.log" | tail -3
+    bash "$T/run_unit_tests.sh" "$W/Desktop-App/build" </dev/null 2>&1 | tee "$LOGS/06-unit-tests.log" \
+    | grep -E "^=== |FAILED|SKIPPED|unit tests:|Totals|all tests passed"
 
 step "IKEv2 leak/safety tests (sealed: --network none, own network namespaces)"
 inb "SRC=$W/Desktop-App/src ITEST_DIR=$T OUT=/w/testbin bash $T/build_controller_itest.sh" > "$LOGS/07-itest-build.log" 2>&1

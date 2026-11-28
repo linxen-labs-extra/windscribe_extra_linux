@@ -15,6 +15,8 @@ All notable changes to this project are documented here. The format follows
 - Install instructions use `apt install ./…deb`, which also installs the strongSwan dependencies.
 
 ### Fixed
+- Unit tests that report "skipped" (exit code 77, as CTest does) are no longer counted as failures. v2.26's
+  nftables controller test skips itself in the sealed container, where user namespaces are not available.
 - The build no longer fails on v2.26: wstunnel's separate installer was removed upstream (it now comes from vcpkg).
 - Build-failure issues could not be created after the move to an organization, because the workflow
   tried to assign them to the organization account.

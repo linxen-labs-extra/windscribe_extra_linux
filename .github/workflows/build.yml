@@ -110,7 +110,7 @@ jobs:
           fi
 
       - name: Report a patch conflict
-        if: steps.patches.outputs.ok == 'false'
+        if: steps.patches.outputs.ok == 'false' && github.ref == 'refs/heads/main'
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ steps.pick.outputs.tag }}
@@ -182,11 +182,14 @@ jobs:
           name: logs-${{ needs.check.outputs.release }}
           path: |
             work/logs/
+            work/out/
             summary.txt
           retention-days: 30
           if-no-files-found: ignore
 
       - name: Publish the release
+        # Only builds of the main branch are published; test runs on other branches just keep their logs.
+        if: github.ref == 'refs/heads/main'
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.check.outputs.tag }}
@@ -225,7 +228,7 @@ jobs:
           done
 
       - name: Report a failed build
-        if: failure()
+        if: failure() && github.ref == 'refs/heads/main'
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.check.outputs.tag }}

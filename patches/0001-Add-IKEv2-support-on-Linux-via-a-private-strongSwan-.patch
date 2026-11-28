@@ -1,7 +1,7 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From 4e87bad13a9d82e7d756ac50d328cbf6d4bd609f Mon Sep 17 00:00:00 2001
 From: "Windscribe Fork (local)" <fork@localhost>
 Date: Fri, 27 Nov 2026 16:26:21 -0500
-Subject: [PATCH 1/7] Add IKEv2 support on Linux via a private strongSwan
+Subject: [PATCH 1/8] Add IKEv2 support on Linux via a private strongSwan
  charon
 
 The Linux build listed IKEv2 as unsupported and its connector was a stub.
@@ -35,7 +35,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  .../tests/ikev2connection.test.h              |   4 +
  .../engine/engine/helper/helper_posix.cpp     |  68 +++
  .../engine/engine/helper/helper_posix.h       |  11 +
- src/helper/common/helper_commands.h           |  26 +-
+ src/helper/common/helper_commands.h           |  25 +-
  src/helper/linux/CMakeLists.txt               |   4 +
  src/helper/linux/ikev2/ikev2_config.cpp       | 433 +++++++++++++
  src/helper/linux/ikev2/ikev2_config.h         |  82 +++
@@ -51,7 +51,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  src/helper/linux/tests/CMakeLists.txt         |   9 +
  src/helper/linux/tests/ikev2config.test.cpp   | 357 +++++++++++
  .../gui/linux/debian_package/DEBIAN/control   |   3 +-
- 23 files changed, 2682 insertions(+), 18 deletions(-)
+ 23 files changed, 2681 insertions(+), 18 deletions(-)
  create mode 100644 src/helper/linux/ikev2/ikev2_config.cpp
  create mode 100644 src/helper/linux/ikev2/ikev2_config.h
  create mode 100644 src/helper/linux/ikev2/ikev2_controller.cpp
@@ -484,16 +484,15 @@ index 3bdfaa58..542c382d 100644
      void installerCleanupStaged();
  };
 diff --git a/src/helper/common/helper_commands.h b/src/helper/common/helper_commands.h
-index 7ef03338..4d4a4c6c 100644
+index 6d135a3d..973ba4b9 100644
 --- a/src/helper/common/helper_commands.h
 +++ b/src/helper/common/helper_commands.h
-@@ -105,7 +105,13 @@ enum class HelperCommand {
-     resetMacAddresses,
-     setOpenVpnDcoMode,
-     installerStageAndVerify,
--    installerCleanupStaged
-+    installerCleanupStaged,
-+
+@@ -103,7 +103,12 @@ enum class HelperCommand {
+     installerCleanupStaged,
+ 
+     // Common
+-    setDebugTrace
++    setDebugTrace,
 +    // Linux IKEv2 (custom build). Appended last so every earlier command keeps its numeric id.
 +    startIkev2,
 +    stopIkev2,
@@ -502,7 +501,7 @@ index 7ef03338..4d4a4c6c 100644
  };
  
  
-@@ -163,6 +169,24 @@ enum WireGuardServiceState {
+@@ -161,6 +166,24 @@ enum WireGuardServiceState {
      kWgStateActive,     // WireGuard is connected.
  };
  
@@ -528,10 +527,10 @@ index 7ef03338..4d4a4c6c 100644
      bool isConnected;
      CmdProtocolType protocol;
 diff --git a/src/helper/linux/CMakeLists.txt b/src/helper/linux/CMakeLists.txt
-index 27e5ff60..388687e6 100644
+index dd380168..aed95032 100644
 --- a/src/helper/linux/CMakeLists.txt
 +++ b/src/helper/linux/CMakeLists.txt
-@@ -27,6 +27,10 @@ set(SOURCES
+@@ -35,6 +35,10 @@ set(SOURCES
      dnsleakprotect.cpp
      firewallcontroller.cpp
      firewallonboot.cpp
@@ -2518,7 +2517,7 @@ index 00000000..0ab499f3
 +
 +} // namespace vici
 diff --git a/src/helper/linux/main.cpp b/src/helper/linux/main.cpp
-index 8873e7dc..ec0af64f 100644
+index 322b9170..b576dcc8 100644
 --- a/src/helper/linux/main.cpp
 +++ b/src/helper/linux/main.cpp
 @@ -4,6 +4,7 @@
@@ -2529,9 +2528,9 @@ index 8873e7dc..ec0af64f 100644
  #include "utils.h"
  #include "utils/log/spdlog_utils.h"
  
-@@ -65,6 +66,10 @@ int main(int argc, const char *argv[])
-         return EXIT_SUCCESS;
-     }
+@@ -59,6 +60,10 @@ int main()
+     spdlog::info("Debug build");
+ #endif
  
 +    // A previous helper instance may have died with an IKEv2 tunnel up; its private charon and
 +    // interface must not outlive it.
@@ -2541,7 +2540,7 @@ index 8873e7dc..ec0af64f 100644
      signal(SIGFPE, handler_sigterm);
      signal(SIGABRT, handler_sigterm);
 diff --git a/src/helper/linux/process_command.cpp b/src/helper/linux/process_command.cpp
-index 0ef4b14d..6d80e428 100644
+index 34be0771..b11b7e42 100644
 --- a/src/helper/linux/process_command.cpp
 +++ b/src/helper/linux/process_command.cpp
 @@ -1,5 +1,6 @@
@@ -2550,17 +2549,17 @@ index 0ef4b14d..6d80e428 100644
 +#include <algorithm>
  #include <fcntl.h>
  #include <fstream>
- #include <sstream>
-@@ -12,6 +13,7 @@
+ #include <net/if.h>
+@@ -18,6 +19,7 @@
  #include "dnsleakprotect.h"
  #include "firewallcontroller.h"
  #include "firewallonboot.h"
 +#include "ikev2/ikev2_controller.h"
  #include "installer_verifier.h"
  #include "network_marks.h"
- #include "ovpn.h"
-@@ -697,3 +699,46 @@ std::string installerCleanupStaged(const std::string &pars)
-     InstallerVerifier::cleanupStaged();
+ #include "split_tunneling/split_tunneling.h"
+@@ -555,3 +557,46 @@ std::string setDebugTrace(const std::string &pars)
+     }
      return std::string();
  }
 +
@@ -2607,13 +2606,13 @@ index 0ef4b14d..6d80e428 100644
 +    return serializeResult(Ikev2Controller::instance().configureNetwork(dnsServers, script));
 +}
 diff --git a/src/helper/linux/process_command.h b/src/helper/linux/process_command.h
-index 4177174f..287e8505 100644
+index 7a2751b4..dd26178f 100644
 --- a/src/helper/linux/process_command.h
 +++ b/src/helper/linux/process_command.h
-@@ -31,6 +31,10 @@ std::string clearWifiHistoryData(const std::string &pars);
- std::string setOpenVpnDcoMode(const std::string &pars);
+@@ -30,6 +30,10 @@ std::string setOpenVpnDcoMode(const std::string &pars);
  std::string installerStageAndVerify(const std::string &pars);
  std::string installerCleanupStaged(const std::string &pars);
+ std::string setDebugTrace(const std::string &pars);
 +std::string startIkev2(const std::string &pars);
 +std::string stopIkev2(const std::string &pars);
 +std::string getIkev2Status(const std::string &pars);
@@ -2621,12 +2620,12 @@ index 4177174f..287e8505 100644
  
  static const std::map<const HelperCommand, std::function<std::string(const std::string &)>> kCommands = {
      { HelperCommand::getHelperVersion, getHelperVersion },
-@@ -57,7 +61,11 @@ static const std::map<const HelperCommand, std::function<std::string(const std::
-     { HelperCommand::clearWifiHistoryData, clearWifiHistoryData },
+@@ -55,7 +59,11 @@ static const std::map<const HelperCommand, std::function<std::string(const std::
      { HelperCommand::setOpenVpnDcoMode, setOpenVpnDcoMode },
      { HelperCommand::installerStageAndVerify, installerStageAndVerify },
--    { HelperCommand::installerCleanupStaged, installerCleanupStaged }
-+    { HelperCommand::installerCleanupStaged, installerCleanupStaged },
+     { HelperCommand::installerCleanupStaged, installerCleanupStaged },
+-    { HelperCommand::setDebugTrace, setDebugTrace }
++    { HelperCommand::setDebugTrace, setDebugTrace },
 +    { HelperCommand::startIkev2, startIkev2 },
 +    { HelperCommand::stopIkev2, stopIkev2 },
 +    { HelperCommand::getIkev2Status, getIkev2Status },
@@ -2635,13 +2634,13 @@ index 4177174f..287e8505 100644
  
  std::string processCommand(HelperCommand cmdId, const std::string &pars, uid_t clientUid);
 diff --git a/src/helper/linux/tests/CMakeLists.txt b/src/helper/linux/tests/CMakeLists.txt
-index 0ab78818..af4c9373 100644
+index 573e09ee..75493c71 100644
 --- a/src/helper/linux/tests/CMakeLists.txt
 +++ b/src/helper/linux/tests/CMakeLists.txt
-@@ -41,4 +41,13 @@ if(IS_BUILD_TESTS)
-     )
-     set_target_properties(mainroutetable.test PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
-     ws_add_test(mainroutetable)
+@@ -94,4 +94,13 @@ if(IS_BUILD_TESTS)
+     set_target_properties(tunnelinterfacenames.test PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
+     ws_add_test(tunnelinterfacenames)
+     set_tests_properties(tunnelinterfacenames PROPERTIES SKIP_RETURN_CODE 77)
 +
 +    # Linux IKEv2 (custom build): VICI codec, generated charon config and parsers. Pure code, offline.
 +    add_executable(ikev2config.test
@@ -3029,3 +3028,6 @@ index 592e9e29..84df0e5b 100644
  Conflicts: windscribe-cli
  Maintainer: Windscribe Limited <hello@windscribe.com>
  Description: Windscribe
+-- 
+2.43.0
+

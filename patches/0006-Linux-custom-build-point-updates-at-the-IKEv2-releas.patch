@@ -1,7 +1,7 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From 28454d32650ef9f394bf5037888642ad579db583 Mon Sep 17 00:00:00 2001
 From: "Windscribe Fork (local)" <fork@localhost>
 Date: Fri, 27 Nov 2026 17:59:56 -0500
-Subject: [PATCH 6/7] Linux custom build: point updates at the IKEv2 releases
+Subject: [PATCH 6/8] Linux custom build: point updates at the IKEv2 releases
  page
 
 The in-app updater downloads and installs the official package, which
@@ -37,10 +37,10 @@ index d5f30133..d75f4bc8 100644
      set(DEB_PACKAGE_DIR "${CMAKE_BINARY_DIR}/debian_package")
      ws_resolve_output_name("${WS_LINUX_OUTPUT_NAME}" DEB_PACKAGE_NAME)
 diff --git a/src/client/client-common/types/enums.h b/src/client/client-common/types/enums.h
-index 1a38851d..6ba1fb8b 100644
+index 69ae26d6..315a0af4 100644
 --- a/src/client/client-common/types/enums.h
 +++ b/src/client/client-common/types/enums.h
-@@ -247,7 +247,10 @@ enum UPDATE_VERSION_ERROR
+@@ -243,7 +243,10 @@ enum UPDATE_VERSION_ERROR
      UPDATE_VERSION_ERROR_OTHER_FAIL = 3,
      UPDATE_VERSION_ERROR_START_INSTALLER_FAIL = 8,
      UPDATE_VERSION_ERROR_CANCELLED = 9,
@@ -53,10 +53,10 @@ index 1a38851d..6ba1fb8b 100644
  
  enum APP_SKIN
 diff --git a/src/client/engine/engine/engine.cpp b/src/client/engine/engine/engine.cpp
-index 37a1afa9..f5a0668f 100644
+index 010de65f..9904f7b6 100644
 --- a/src/client/engine/engine/engine.cpp
 +++ b/src/client/engine/engine/engine.cpp
-@@ -2004,6 +2004,13 @@ void Engine::updateVersionImpl(qint64 windowHandle)
+@@ -1991,6 +1991,13 @@ void Engine::updateVersionImpl(qint64 windowHandle)
  {
      guiWindowHandle_ = windowHandle;
  
@@ -71,10 +71,10 @@ index 37a1afa9..f5a0668f 100644
      {
          QMap<QString, QString> downloads;
 diff --git a/src/client/frontend/gui/mainwindow.cpp b/src/client/frontend/gui/mainwindow.cpp
-index 1ad34370..e2e7fb90 100644
+index e178533a..f7a63d60 100644
 --- a/src/client/frontend/gui/mainwindow.cpp
 +++ b/src/client/frontend/gui/mainwindow.cpp
-@@ -2915,7 +2915,10 @@ void MainWindow::onBackendUpdateVersionChanged(uint progressPercent, UPDATE_VERS
+@@ -2942,7 +2942,10 @@ void MainWindow::onBackendUpdateVersionChanged(uint progressPercent, UPDATE_VERS
              } else {
                  QString titleText = tr("Auto-Update Failed");
                  QString descText;
@@ -87,10 +87,10 @@ index 1ad34370..e2e7fb90 100644
                      if (backend_->isDisconnected()) {
                          descText += tr("  If you are on a restrictive network, please connect the VPN before trying the download again.");
 diff --git a/src/windscribe-cli/strings.cpp b/src/windscribe-cli/strings.cpp
-index 710760ac..fa60351c 100644
+index b09c09dc..cd9362f0 100644
 --- a/src/windscribe-cli/strings.cpp
 +++ b/src/windscribe-cli/strings.cpp
-@@ -173,7 +173,9 @@ QString dataString(qint64 data)
+@@ -180,7 +180,9 @@ QString dataString(qint64 data)
  
  QString updateErrorString(UPDATE_VERSION_ERROR error)
  {
@@ -101,3 +101,6 @@ index 710760ac..fa60351c 100644
          return QString("Update error: download failed. Please try again or try a different network.");
      } else if (error == UPDATE_VERSION_ERROR_CANCELLED || error == UPDATE_VERSION_ERROR_ELEVATION_DECLINED) {
          return QString("Update cancelled.");
+-- 
+2.43.0
+

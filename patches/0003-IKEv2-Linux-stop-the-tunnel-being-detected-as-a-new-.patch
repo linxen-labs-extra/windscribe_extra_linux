@@ -1,7 +1,7 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From c3b4c728488d986067fb48d44f471f034caca172 Mon Sep 17 00:00:00 2001
 From: "Windscribe Fork (local)" <fork@localhost>
 Date: Fri, 27 Nov 2026 17:02:42 -0500
-Subject: [PATCH 3/7] IKEv2 (Linux): stop the tunnel being detected as a new
+Subject: [PATCH 3/8] IKEv2 (Linux): stop the tunnel being detected as a new
  network
 
 After IKEv2 connected, its 0/1 and 128/1 routes on the wsikev2 interface
@@ -52,7 +52,7 @@ index b62fb901..8b11d5b0 100644
          COMMAND sed -i "s/Architecture: .*/Architecture: ${PACKAGE_ARCH}/"
                  "${DEB_PACKAGE_DIR}/${DEB_PACKAGE_NAME}/DEBIAN/control"
 diff --git a/src/client/client-common/tests/networkutilslinux.test.cpp b/src/client/client-common/tests/networkutilslinux.test.cpp
-index 308809bf..afae5b45 100644
+index 308809bf..dbc3a03f 100644
 --- a/src/client/client-common/tests/networkutilslinux.test.cpp
 +++ b/src/client/client-common/tests/networkutilslinux.test.cpp
 @@ -87,4 +87,41 @@ void TestNetworkUtilsLinux::testIsIpv6EnabledWhenSysctlsUnreadable()
@@ -109,10 +109,10 @@ index 58808e58..1a99345e 100644
 +    void testDefaultRouteIgnoresIkev2Tunnel();
  };
 diff --git a/src/client/client-common/utils/dns_utils/dnsutils_linux.cpp b/src/client/client-common/utils/dns_utils/dnsutils_linux.cpp
-index 6270272a..50d9fdd2 100644
+index d7e07a87..947bafca 100644
 --- a/src/client/client-common/utils/dns_utils/dnsutils_linux.cpp
 +++ b/src/client/client-common/utils/dns_utils/dnsutils_linux.cpp
-@@ -136,10 +136,10 @@ static void getOSDefaultDnsServers_Resolvectl(const QString &excludeInterface,
+@@ -137,10 +137,10 @@ static void getOSDefaultDnsServers_Resolvectl(const QString &excludeInterface,
      }
  
      // Parsing is shared with the helper's leak-protection snapshot so a fix lands on both sides at once;
@@ -127,10 +127,10 @@ index 6270272a..50d9fdd2 100644
  
  static void getOSDefaultDnsServers_ResolvConf(const QStringList &excludeDnsServers,
 diff --git a/src/client/client-common/utils/network_utils/network_utils_linux.cpp b/src/client/client-common/utils/network_utils/network_utils_linux.cpp
-index df8cd1f7..3514e6c6 100644
+index dbceaeb7..01b7901e 100644
 --- a/src/client/client-common/utils/network_utils/network_utils_linux.cpp
 +++ b/src/client/client-common/utils/network_utils/network_utils_linux.cpp
-@@ -224,12 +224,30 @@ void getDefaultRoute(QString &outGatewayIp, QString &outInterfaceName, QString &
+@@ -226,12 +226,30 @@ void getDefaultRoute(QString &outGatewayIp, QString &outInterfaceName, QString &
      outGatewayIp.clear();
      outAdapterIp.clear();
  
@@ -166,7 +166,7 @@ index df8cd1f7..3514e6c6 100644
              continue;
          }
          // only consider routes which have a destination of 0.0.0.0.
-@@ -237,11 +255,10 @@ void getDefaultRoute(QString &outGatewayIp, QString &outInterfaceName, QString &
+@@ -239,11 +257,10 @@ void getDefaultRoute(QString &outGatewayIp, QString &outInterfaceName, QString &
          // if it has not yet passed a connectivity check
          if (entry.metric < lowestMetric && entry.destination == "0.0.0.0") {
              lowestMetric = entry.metric;
@@ -180,7 +180,7 @@ index df8cd1f7..3514e6c6 100644
  }
  
  // Convert 32 hex digits (no separators) — the form used by /proc/net/ipv6_route — into a textual
-@@ -304,7 +321,7 @@ void getDefaultRouteV6(QString &outGatewayIp, QString &outInterfaceName, QString
+@@ -307,7 +324,7 @@ void getDefaultRouteV6(QString &outGatewayIp, QString &outInterfaceName, QString
          }
  
          const QString interface = split[9];
@@ -240,3 +240,6 @@ index 5aa16a19..758e97ac 100644
                  const types::IpAddress vip(virtualIp.toStdString());
                  info.addAdapterIp(vip);
                  info.addGatewayIp(vip);
+-- 
+2.43.0
+

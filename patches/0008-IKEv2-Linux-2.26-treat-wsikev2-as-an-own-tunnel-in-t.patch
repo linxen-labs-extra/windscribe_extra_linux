@@ -1,0 +1,119 @@
+From cde19ac20b23b4439549d879196d68e51317c543 Mon Sep 17 00:00:00 2001
+From: "Windscribe Fork (local)" <fork@localhost>
+Date: Sat, 28 Nov 2026 08:38:30 +0000
+Subject: [PATCH 8/8] IKEv2 (Linux, 2.26): treat wsikev2 as an own tunnel in
+ the new NetworkManager drop-in and route filter
+
+Windscribe 2.26 added a NetworkManager drop-in listing the app's tunnel
+interfaces and a route-event filter that ignores routes on them. Add the
+IKEv2 interface to both, so NetworkManager leaves it alone and its routes
+are not mistaken for a network change.
+---
+ .../networkdetectionmanager/routeeventfilter_linux.cpp |  3 ++-
+ .../tests/routeeventfilter.test.cpp                    |  4 +++-
+ src/helper/linux/tests/tunnelinterfacenames.test.cpp   | 10 +++++++---
+ src/helper/linux/tunnel_interface_names.h              |  4 +++-
+ .../usr/lib/NetworkManager/conf.d/90-windscribe.conf   |  4 ++--
+ 5 files changed, 17 insertions(+), 8 deletions(-)
+
+diff --git a/src/client/engine/engine/networkdetectionmanager/routeeventfilter_linux.cpp b/src/client/engine/engine/networkdetectionmanager/routeeventfilter_linux.cpp
+index a7d2aa7d..41dc3520 100644
+--- a/src/client/engine/engine/networkdetectionmanager/routeeventfilter_linux.cpp
++++ b/src/client/engine/engine/networkdetectionmanager/routeeventfilter_linux.cpp
+@@ -13,7 +13,8 @@ constexpr auto kTrustWindow = std::chrono::seconds(2);
+ 
+ bool isTunnelName(const std::string &name)
+ {
+-    return name.compare(0, 3, "tun") == 0 || name.compare(0, 4, "utun") == 0;
++    // "wsikev2" is the custom build's IKEv2 interface: its routes are the app's own, like tun/utun.
++    return name.compare(0, 3, "tun") == 0 || name.compare(0, 4, "utun") == 0 || name == "wsikev2";
+ }
+ 
+ }  // namespace
+diff --git a/src/client/engine/engine/networkdetectionmanager/tests/routeeventfilter.test.cpp b/src/client/engine/engine/networkdetectionmanager/tests/routeeventfilter.test.cpp
+index f9513046..ee3c12b7 100644
+--- a/src/client/engine/engine/networkdetectionmanager/tests/routeeventfilter.test.cpp
++++ b/src/client/engine/engine/networkdetectionmanager/tests/routeeventfilter.test.cpp
+@@ -127,10 +127,12 @@ void TestRouteEventFilter::physicalRouteRefreshes()
+ void TestRouteEventFilter::tunnelRouteIsTunnelOnly()
+ {
+     Env env;
+-    env.names = {{5, "tun0"}, {6, "utun420"}};
++    env.names = {{5, "tun0"}, {6, "utun420"}, {7, "wsikev2"}};
+     auto filter = env.makeFilter();
+     QCOMPARE(classify(filter, routeMessage(RTM_NEWROUTE, 5)), Result::TunnelOnly);
+     QCOMPARE(classify(filter, routeMessage(RTM_DELROUTE, 6)), Result::TunnelOnly);
++    // IKEv2 tunnel routes must not look like a network change (that switched protocols back).
++    QCOMPARE(classify(filter, routeMessage(RTM_NEWROUTE, 7)), Result::TunnelOnly);
+ }
+ 
+ void TestRouteEventFilter::routeWithoutOutputInterfaceRefreshes()
+diff --git a/src/helper/linux/tests/tunnelinterfacenames.test.cpp b/src/helper/linux/tests/tunnelinterfacenames.test.cpp
+index 061256b8..497b0eec 100644
+--- a/src/helper/linux/tests/tunnelinterfacenames.test.cpp
++++ b/src/helper/linux/tests/tunnelinterfacenames.test.cpp
+@@ -82,21 +82,25 @@ bool testDropInListsEveryTunnelInterface()
+     const std::set<std::string> names = unmanagedInterfaceNames(file, listLines);
+     // Appending (+=) rather than assigning keeps the distribution's own list, e.g. Ubuntu's.
+     VERIFY(listLines == 1);
+-    const std::set<std::string> expected = {TunnelInterfaceNames::kWireGuard, TunnelInterfaceNames::kOpenVpn};
++    const std::set<std::string> expected = {TunnelInterfaceNames::kWireGuard, TunnelInterfaceNames::kOpenVpn,
++                                            TunnelInterfaceNames::kIkev2};
+     VERIFY(names == expected);
+     return true;
+ }
+ 
+ void testNamesFitAndAreDistinct()
+ {
+-    const std::set<std::string> names = {TunnelInterfaceNames::kWireGuard, TunnelInterfaceNames::kOpenVpn};
+-    VERIFY(names.size() == 2);
++    const std::set<std::string> names = {TunnelInterfaceNames::kWireGuard, TunnelInterfaceNames::kOpenVpn,
++                                         TunnelInterfaceNames::kIkev2};
++    VERIFY(names.size() == 3);
+     for (const std::string &name : names) {
+         VERIFY(!name.empty() && name.size() < 16);  // IFNAMSIZ includes the terminator.
+     }
+     // OpenVPN infers the device type from the "tun" prefix, and the client's tunnel checks
+     // (route filter, default-route and DNS exclusions) match on "tun"/"utun".
+     VERIFY(std::string(TunnelInterfaceNames::kOpenVpn).compare(0, 3, "tun") == 0);
++    // The helper's IKEv2 code uses its own constant; both must name the same interface.
++    VERIFY(std::string(TunnelInterfaceNames::kIkev2) == "wsikev2");
+ }
+ 
+ }  // namespace
+diff --git a/src/helper/linux/tunnel_interface_names.h b/src/helper/linux/tunnel_interface_names.h
+index e602aa29..82aa8857 100644
+--- a/src/helper/linux/tunnel_interface_names.h
++++ b/src/helper/linux/tunnel_interface_names.h
+@@ -1,6 +1,6 @@
+ #pragma once
+ 
+-// The interfaces the helper creates for WireGuard and OpenVPN. The names are fixed so that the NetworkManager
++// The interfaces the helper creates for WireGuard, OpenVPN and IKEv2. The names are fixed so that the NetworkManager
+ // drop-in installed with the app (usr/lib/NetworkManager/conf.d/90-<product>.conf) can leave them
+ // unmanaged. NetworkManager otherwise adopts each one as an external connection and runs its
+ // connectivity check on it, which stalls NetworkManager for seconds on every connect and disconnect,
+@@ -10,4 +10,6 @@ namespace TunnelInterfaceNames
+ {
+ inline constexpr const char *kWireGuard = "utun420";
+ inline constexpr const char *kOpenVpn = "tun420";
++// Linux IKEv2 (custom build): the XFRM interface of the private strongSwan tunnel.
++inline constexpr const char *kIkev2 = "wsikev2";
+ }
+diff --git a/src/installer/windscribe/linux/usr/lib/NetworkManager/conf.d/90-windscribe.conf b/src/installer/windscribe/linux/usr/lib/NetworkManager/conf.d/90-windscribe.conf
+index 059b7a8a..ce71cb42 100644
+--- a/src/installer/windscribe/linux/usr/lib/NetworkManager/conf.d/90-windscribe.conf
++++ b/src/installer/windscribe/linux/usr/lib/NetworkManager/conf.d/90-windscribe.conf
+@@ -1,7 +1,7 @@
+-# Leave Windscribe's tunnel interfaces (WireGuard, OpenVPN) alone. NetworkManager otherwise adopts
++# Leave Windscribe's tunnel interfaces (WireGuard, OpenVPN, IKEv2) alone. NetworkManager otherwise adopts
+ # each one as an external connection and runs its connectivity check on it, which stalls NetworkManager
+ # for seconds on every connect and disconnect. "+=" appends to the distribution's list instead of
+ # replacing it, and the 90- prefix sorts this file after distribution files that set the list with "=".
+ # The names must match src/helper/linux/tunnel_interface_names.h.
+ [keyfile]
+-unmanaged-devices+=interface-name:utun420;interface-name:tun420
++unmanaged-devices+=interface-name:utun420;interface-name:tun420;interface-name:wsikev2
+-- 
+2.43.0
+

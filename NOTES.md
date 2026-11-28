@@ -6,7 +6,7 @@ fresh upstream checkout. Contains no secrets, credentials or personal data.
 ## Contents
 | Path | What |
 |---|---|
-| `patches/0001…0007-*.patch` | `git format-patch v2.25.8..ikev2` — apply in order with `git am -3` on top of upstream tag `v2.25.8` |
+| `patches/0001…0007-*.patch` | `git format-patch v2.26.5..ikev2` — apply in order with `git am -3` on top of upstream tag `v2.26.5` (0008 adds the IKEv2 interface to the NetworkManager drop-in and route filter that 2.26 introduced) |
 | `docker/Dockerfile.builder-go125` | Go 1.25.14 overlay for the upstream builder image (`--build-arg BASE=<upstream image>`) |
 | `docker/Dockerfile.host-like` | Test image: `ubuntu:26.10` + strongSwan 6.0.7 (`charon-systemd`) |
 | `docker/Dockerfile.jammy` | Test image: `ubuntu:22.04` + strongSwan 5.9.5 (plain `charon` and `charon-systemd`) |
@@ -15,7 +15,7 @@ fresh upstream checkout. Contains no secrets, credentials or personal data.
 
 ## One command
 ```bash
-WORKSPACE=$PWD/work ./scripts/ci-build.sh v2.25.8
+WORKSPACE=$PWD/work ./scripts/ci-build.sh v2.26.5
 ```
 Result: `work/out/windscribe_2.25.8-ikev2.5_amd64.deb` + `SHA256SUMS`; logs in `work/logs/`. Exit code ≠ 0 if
 any patch, build step or test fails.

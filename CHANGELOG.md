@@ -15,6 +15,7 @@ All notable changes to this project are documented here. The format follows
 - Install instructions use `apt install ./…deb`, which also installs the strongSwan dependencies.
 
 ### Fixed
+- The build no longer fails on v2.26: wstunnel's separate installer was removed upstream (it now comes from vcpkg).
 - Build-failure issues could not be created after the move to an organization, because the workflow
   tried to assign them to the organization account.
 

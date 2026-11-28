@@ -44,8 +44,13 @@ inb() {
 step "vcpkg"
 inb "/w/ws-vcpkg-registry/install-vcpkg/vcpkg_install.sh /w/vcpkg" > "$LOGS/03-vcpkg.log" 2>&1
 
-step "wstunnel dependency"
-inb "cd $W/Desktop-App/tools/deps && ./install_wstunnel" > "$LOGS/04-wstunnel.log" 2>&1
+# Up to v2.25 wstunnel had its own installer; from v2.26 it comes from vcpkg with the other libraries.
+if [ -x "$W/Desktop-App/tools/deps/install_wstunnel" ]; then
+    step "wstunnel dependency"
+    inb "cd $W/Desktop-App/tools/deps && ./install_wstunnel" > "$LOGS/04-wstunnel.log" 2>&1
+else
+    step "wstunnel dependency: provided by vcpkg in this version"
+fi
 
 step "Build (build_all --dev-mode --build-tests)"
 inb "cd $W/Desktop-App/tools && ./build_all --dev-mode --build-tests" > "$LOGS/05-build.log" 2>&1

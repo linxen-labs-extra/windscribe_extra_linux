@@ -33,22 +33,22 @@ apply to is the one used by the build (`scripts/ci-build.sh`, and [docs/BUILDING
 # 1. Get the upstream source at the version the patches are based on
 git clone https://github.com/Windscribe/Desktop-App.git
 cd Desktop-App
-git checkout -b ikev2 v2.25.8
+git checkout -b ikev2 v2.26.5
 
 # 2. Apply the current patch set
 git am -3 /path/to/windscribe_extra_linux/patches/*.patch
 
 # 3. Make your change: either a new commit, or edit an existing one with
-#    git rebase -i v2.25.8   (mark the commit as "edit", change, git commit --amend, git rebase --continue)
+#    git rebase -i v2.26.5   (mark the commit as "edit", change, git commit --amend, git rebase --continue)
 
 # 4. Export the series again, replacing the old files
 rm /path/to/windscribe_extra_linux/patches/*.patch
-git format-patch --zero-commit --no-signature -o /path/to/windscribe_extra_linux/patches v2.25.8
+git format-patch --zero-commit --no-signature -o /path/to/windscribe_extra_linux/patches v2.26.5
 ```
 
 Then, in this repository:
 
-1. Run the full build and tests: `WORKSPACE=$PWD/work ./scripts/ci-build.sh v2.25.8`. It needs Docker
+1. Run the full build and tests: `WORKSPACE=$PWD/work ./scripts/ci-build.sh v2.26.5`. It needs Docker
    and about 25 GB of disk. All tests run in containers with networking turned off.
 2. If the change matters to users, bump `WS_DEB_VERSION_SUFFIX` in `cmake/packaging_linux.cmake`
    (inside the patches) and add an entry under **Unreleased** in [CHANGELOG.md](CHANGELOG.md).

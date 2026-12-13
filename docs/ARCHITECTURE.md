@@ -61,11 +61,12 @@ kernel's sock_diag interface and closes them with `SOCK_DESTROY`, as `ss -K` doe
 connections (the engine's API calls, OpenVPN over TCP and the proxies that carry the tunnel) are kept, and
 so are connections to LAN addresses when *Allow LAN traffic* is on. With app split tunneling, excluded apps
 keep their connections, and in inclusive mode only the included apps' connections are closed. The kernel
-needs `CONFIG_INET_DIAG_DESTROY`, which Ubuntu and Debian kernels have; without it the helper logs a warning
-and nothing is closed.
+needs `CONFIG_INET_DIAG_DESTROY`, which the supported Debian, Ubuntu, and Fedora kernels provide.
+The helper logs a warning if the kernel lacks this support.
 
 **Updates.** The official in-app updater would replace this build with one that has no IKEv2, so it is
-disabled. The app shows where to get updates instead.
+disabled. Use the [APT](APT.md) or [DNF](DNF.md) repository to receive project updates through your
+package manager.
 
 ## Known limitations
 
@@ -73,4 +74,5 @@ disabled. The app shows where to get updates instead.
 - Certificate revocation (CRL/OCSP) is not checked, because nothing is fetched outside the tunnel setup.
 - EAP-MSCHAPv2 is used because the Windscribe servers require it.
 - Split tunneling together with IKEv2 has not been tested yet.
-- Builds are unsigned `--dev-mode` builds.
+- The app binaries are built with `--dev-mode`. The release workflow signs the Fedora RPM when the
+  project signing key is available.

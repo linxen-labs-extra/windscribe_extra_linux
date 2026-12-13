@@ -11,6 +11,7 @@ tag still reports version 2.26.4, so both packages use **2.26.4-ikev2.6**.
 | `docker/Dockerfile.host-like` | Test image: `ubuntu:26.10` + strongSwan 6.0.7 (`charon-systemd`) |
 | `docker/Dockerfile.jammy` | Test image: `ubuntu:22.04` + strongSwan 5.9.5 (plain `charon` and `charon-systemd`) |
 | `docker/Dockerfile.fedora-*` | RPM build image and Fedora 43/44 test image |
+| `docker/Dockerfile.dnf` | Tooling for signing the Fedora RPM and generating DNF repository metadata |
 | `rpm/windscribe.spec` | Fedora dependency declarations, package files and install scripts |
 | `scripts/ci-build.sh` | Build the app and both packages, then run unit, install and leak tests |
 | `tests/` | Standalone copies of the test harness (the same files are added to the repo by the patches under `tools/linux-ikev2-tests/`) |
@@ -22,6 +23,8 @@ WORKSPACE=$PWD/work ./scripts/ci-build.sh v2.26.5
 The output in `work/out/` includes `windscribe_2.26.4-ikev2.6_amd64.deb`,
 `windscribe-2.26.4-1.ikev2.6.x86_64.rpm`, and `SHA256SUMS`. Logs are in `work/logs/`. The command exits
 with an error if a patch, build step or test fails.
+
+Release signing and publication run separately in GitHub Actions. See [RELEASING.md](RELEASING.md).
 
 ## Build the RPM from an existing IKEv2 package
 
@@ -86,4 +89,5 @@ docker run … ws-itest-jammy bash /it/run_controller_itest.sh   (CHARON=/usr/li
   (that would remove IKEv2)." The GUI and CLI both show it.
 - The package version suffix is set in `cmake/packaging_linux.cmake` (`WS_DEB_VERSION_SUFFIX "-ikev2.6"`).
 - Upstream tags are not signed; verify the checkout by commit hash (above) if that matters.
-- Builds are unsigned dev-mode builds (`--dev-mode`), as before.
+- Local builds use `--dev-mode` and produce unsigned packages. GitHub Actions signs the release RPM
+  when the project signing key is available.

@@ -1,7 +1,7 @@
 # The apt repository
 
 Every release of this project is also a signed apt repository, so the IKEv2 build can be installed
-and updated with `apt` like any other package.
+and updated with `apt` on Debian and Ubuntu. Fedora users can use the [DNF repository](DNF.md).
 
 ## Setup
 

@@ -75,7 +75,8 @@ jobs:
             echo "::error::Unexpected Windscribe tag '$tag'"; exit 1
           fi
           # The release name changes when either the Windscribe version or our patches change.
-          phash=$(cat patches/*.patch docker/* scripts/ci-build.sh scripts/build-fedora-rpm.sh rpm/windscribe.spec | sha256sum | cut -c1-8)
+          phash=$(cat patches/*.patch docker/* scripts/ci-build.sh scripts/build-fedora-rpm.sh scripts/dnf-repo.sh \
+                  rpm/windscribe.spec apt/windscribe-extra.asc | sha256sum | cut -c1-8)
           release="ikev2-${tag#v}-p${phash}"
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
           echo "release=$release" >> "$GITHUB_OUTPUT"
@@ -185,6 +186,51 @@ jobs:
           set -o pipefail
           WORKSPACE="$GITHUB_WORKSPACE/work" ./scripts/ci-build.sh "${{ needs.check.outputs.tag }}" 2>&1 | tee summary.txt
 
+      - name: Sign the Fedora RPM
+        id: sign_rpm
+        if: github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE: ${{ needs.check.outputs.release }}
+          APT_SIGNING_KEY: ${{ secrets.APT_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          rpms=(work/out/*.rpm)
+          [ "${#rpms[@]}" -eq 1 ]
+          rpm_name=$(basename "${rpms[0]}")
+          published_assets=$(gh release view "$RELEASE" --json assets --jq '.assets[].name' 2>/dev/null || true)
+          docker build -t ws-dnf -f docker/Dockerfile.dnf docker
+          rpm_tool() {
+            local directory=$1 operation=$2
+            shift 2
+            docker run --rm --network none --user "$(id -u):$(id -g)" -e HOME=/tmp \
+              -v "$GITHUB_WORKSPACE:/src:ro" -v "$directory:/packages" "$@" ws-dnf \
+              /src/scripts/dnf-repo.sh "$operation" "/packages/$rpm_name"
+          }
+          if grep -Fxq "$rpm_name" <<< "$published_assets"; then
+            previous=$(mktemp -d "$RUNNER_TEMP/published-rpm.XXXXXX")
+            trap 'rm -rf "$previous"' EXIT
+            gh release download "$RELEASE" --pattern "$rpm_name" --dir "$previous"
+            # Keep any signed asset already referenced by published DNF metadata byte-for-byte.
+            if rpm_tool "$previous" verify-rpm; then
+              cp "$previous/$rpm_name" work/out/
+              (cd work/out && sha256sum ./*.deb ./*.rpm > SHA256SUMS)
+              echo "reused=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            elif [ "$?" -eq 3 ]; then
+              echo "replace_unsigned=true" >> "$GITHUB_OUTPUT"
+            else
+              exit 1
+            fi
+          fi
+          if [ -z "$APT_SIGNING_KEY" ]; then
+            echo "::warning::The signing key is unavailable. Publishing the RPM for manual installation only."
+            exit 0
+          fi
+          rpm_tool "$GITHUB_WORKSPACE/work/out" sign-rpm -e APT_SIGNING_KEY
+          (cd work/out && sha256sum ./*.deb ./*.rpm > SHA256SUMS)
+
       - name: Keep the logs
         if: always()
         uses: actions/upload-artifact@v7
@@ -205,6 +251,8 @@ jobs:
           TAG: ${{ needs.check.outputs.tag }}
           RELEASE: ${{ needs.check.outputs.release }}
           SOURCE: ${{ needs.check.outputs.source }}
+          RPM_REUSED: ${{ steps.sign_rpm.outputs.reused }}
+          REPLACE_UNSIGNED_RPM: ${{ steps.sign_rpm.outputs.replace_unsigned }}
         run: |
           set -euo pipefail
           shopt -s nullglob
@@ -232,6 +280,7 @@ jobs:
             echo '```'
             echo "sudo dnf install ~/Downloads/$rpm_name"
             echo '```'
+            echo "For package-manager updates, see [the DNF repository setup](${{ github.server_url }}/${{ github.repository }}/blob/main/docs/DNF.md)."
             echo "If the app offers to install an official update, decline it: it would remove IKEv2."
             echo
             echo "What changed: see the [changelog](${{ github.server_url }}/${{ github.repository }}/blob/${{ github.sha }}/CHANGELOG.md)."
@@ -246,7 +295,12 @@ jobs:
             echo '```'; cat work/out/SHA256SUMS; echo '```'
           } > notes.md
           if gh release view "$RELEASE" > /dev/null 2>&1; then
-            gh release upload "$RELEASE" "$deb" "$rpm" work/out/SHA256SUMS --clobber
+            if [ "$REPLACE_UNSIGNED_RPM" = true ]; then
+              gh release upload "$RELEASE" "$rpm" --clobber
+            elif [ "$RPM_REUSED" != true ]; then
+              gh release upload "$RELEASE" "$rpm"
+            fi
+            gh release upload "$RELEASE" "$deb" work/out/SHA256SUMS --clobber
             gh release edit "$RELEASE" --notes-file notes.md --latest
           else
             gh release create "$RELEASE" "$deb" "$rpm" work/out/SHA256SUMS --title "Windscribe $ver (IKEv2)" \
@@ -285,5 +339,13 @@ jobs:
     uses: ./.github/workflows/apt.yml
     with:
       release: ${{ needs.check.outputs.release }}
+    secrets:
+      APT_SIGNING_KEY: ${{ secrets.APT_SIGNING_KEY }}
+
+  dnf:
+    name: Publish the DNF repository
+    needs: build
+    if: github.ref == 'refs/heads/main' && needs.build.result == 'success'
+    uses: ./.github/workflows/dnf.yml
     secrets:
       APT_SIGNING_KEY: ${{ secrets.APT_SIGNING_KEY }}

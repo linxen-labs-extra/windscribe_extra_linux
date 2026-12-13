@@ -15,15 +15,15 @@ body:
     attributes:
       label: Package version
       description: Output of `dpkg-query -W windscribe` on Debian or Ubuntu, or `rpm -q windscribe` on Fedora
-      placeholder: windscribe 2.26.5-ikev2.5
+      placeholder: windscribe-2.26.4-1.ikev2.6.x86_64
     validations:
       required: true
   - type: input
     id: distro
     attributes:
       label: Distribution
-      description: Output of `lsb_release -ds`, and your desktop if relevant
-      placeholder: Ubuntu 24.04.1 LTS, GNOME
+      description: Distribution and version from `/etc/os-release`, plus your desktop if relevant
+      placeholder: Fedora Workstation 44, GNOME
     validations:
       required: true
   - type: dropdown

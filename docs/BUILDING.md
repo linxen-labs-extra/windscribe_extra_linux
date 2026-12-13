@@ -1,7 +1,7 @@
 # Building from source
 
-Everything needed to rebuild the `.deb` (currently **2.26.4-ikev2.6**, from the v2.26.5 tag, whose source still reports version 2.26.4) and rerun all tests from a
-fresh upstream checkout. Contains no secrets, credentials or personal data.
+Build the Debian and Fedora packages and run the tests from a fresh upstream checkout. The v2.26.5
+tag still reports version 2.26.4, so both packages use **2.26.4-ikev2.6**.
 
 ## Contents
 | Path | What |
@@ -10,15 +10,30 @@ fresh upstream checkout. Contains no secrets, credentials or personal data.
 | `docker/Dockerfile.builder-go125` | Go 1.25.14 overlay for the upstream builder image (`--build-arg BASE=<upstream image>`) |
 | `docker/Dockerfile.host-like` | Test image: `ubuntu:26.10` + strongSwan 6.0.7 (`charon-systemd`) |
 | `docker/Dockerfile.jammy` | Test image: `ubuntu:22.04` + strongSwan 5.9.5 (plain `charon` and `charon-systemd`) |
-| `scripts/ci-build.sh` | One script: checkout → patch → builder image → vcpkg → wstunnel → build → unit tests → leak tests |
+| `docker/Dockerfile.fedora-*` | RPM build image and Fedora 43/44 test image |
+| `rpm/windscribe.spec` | Fedora dependency declarations, package files and install scripts |
+| `scripts/ci-build.sh` | Build the app and both packages, then run unit, install and leak tests |
 | `tests/` | Standalone copies of the test harness (the same files are added to the repo by the patches under `tools/linux-ikev2-tests/`) |
 
 ## One command
 ```bash
 WORKSPACE=$PWD/work ./scripts/ci-build.sh v2.26.5
 ```
-Result: `work/out/windscribe_2.26.4-ikev2.6_amd64.deb` + `SHA256SUMS`; logs in `work/logs/`. Exit code ≠ 0 if
-any patch, build step or test fails.
+The output in `work/out/` includes `windscribe_2.26.4-ikev2.6_amd64.deb`,
+`windscribe-2.26.4-1.ikev2.6.x86_64.rpm`, and `SHA256SUMS`. Logs are in `work/logs/`. The command exits
+with an error if a patch, build step or test fails.
+
+## Build the RPM from an existing IKEv2 package
+
+Put a verified project `.deb` for `amd64` in `work/out`. The RPM recipe takes the app payload from that
+package and adds Fedora dependencies and installation scripts.
+
+```bash
+docker build -t ws-fedora-rpm -f docker/Dockerfile.fedora-rpm docker
+docker run --rm --network none --user "$(id -u):$(id -g)" -e HOME=/tmp \
+    -v "$PWD:/src:ro" -v "$PWD/work/out:/packages" ws-fedora-rpm \
+    /src/scripts/build-fedora-rpm.sh /packages/windscribe_2.26.4-ikev2.6_amd64.deb /packages
+```
 
 ## Exact steps (what the script runs)
 ```bash
@@ -38,6 +53,9 @@ tools/linux-ikev2-tests/run_unit_tests.sh <build dir>
 SRC=… ITEST_DIR=… OUT=… tools/linux-ikev2-tests/build_controller_itest.sh   # in the builder
 docker run … ws-itest-host  bash /it/run_controller_itest.sh   (CHARON=/usr/sbin/charon-systemd)
 docker run … ws-itest-jammy bash /it/run_controller_itest.sh   (CHARON=/usr/lib/ipsec/charon)
+# Build the Fedora RPM from the Debian package as shown above.
+# Install it in Fedora 43 and 44 using Dockerfile.fedora-test, then run the same sealed
+# controller tests against the Fedora strongSwan package.
 ```
 
 ## Versions used for the current build
@@ -58,7 +76,7 @@ docker run … ws-itest-jammy bash /it/run_controller_itest.sh   (CHARON=/usr/li
   (`$WORKSPACE/.dockerhome/.cache/vcpkg`) restored, a few minutes. Cache that directory (and
   `$WORKSPACE/vcpkg/downloads`) between runs, e.g. with `actions/cache`.
 - Outbound internet during the build (apt, vcpkg sources, Go modules). Tests run with networking off.
-- The leak/safety tests take ≈ 6–8 min per strongSwan version (they include a 35 s rekey test and a
+- The leak/safety tests take ≈ 6–8 min per test image (they include a 35 s rekey test and a
   ~45 s server-outage/DPD test).
 
 ## Caveats

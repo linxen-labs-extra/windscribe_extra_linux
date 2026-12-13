@@ -11,7 +11,7 @@ the host network. Paths assume the build workspace is mounted at `/w`, as `ci-bu
 | Engine unit tests (protocol list, error mapping) | `ikev2connection.test`, `connectionattemptstrategy.test` |
 | All unit tests of a build, sealed | `run_unit_tests.sh <build dir>` in the builder image with `--network none` |
 | VICI client against a real charon | `vici_itest.cpp` in `Dockerfile.host-like` (strongSwan 6.0) / `Dockerfile.jammy` (5.9) |
-| Real helper `Ikev2Controller` end to end | `build_controller_itest.sh`, then `run_controller_itest.sh` in either image with `--cap-add NET_ADMIN --cap-add SYS_ADMIN` |
+| Real helper `Ikev2Controller` end to end | `build_controller_itest.sh`, then `run_controller_itest.sh` in the Ubuntu and Fedora test images with `--cap-add NET_ADMIN --cap-add SYS_ADMIN` |
 
 The end-to-end test creates a test CA, a strongSwan responder in a second network namespace of the
 container, and checks: tunnel up with virtual IP and pushed DNS, routes, ping through the tunnel,

@@ -1,0 +1,81 @@
+name: Publish the DNF repository
+
+on:
+  workflow_call:
+    secrets:
+      APT_SIGNING_KEY:
+        required: false
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: dnf-repo
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    name: Publish signed Fedora repository metadata
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Check for the signing key
+        id: key
+        env:
+          APT_SIGNING_KEY: ${{ secrets.APT_SIGNING_KEY }}
+        run: |
+          if [ -z "$APT_SIGNING_KEY" ]; then
+            echo "::warning::The APT_SIGNING_KEY secret is not set, so the DNF repository was not published."
+            echo "present=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Generate and publish the repository metadata
+        if: steps.key.outputs.present == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          APT_SIGNING_KEY: ${{ secrets.APT_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          release=$(gh release view --json tagName --jq .tagName)
+          [[ "$release" =~ ^ikev2-[0-9]+\.[0-9]+\.[0-9]+-p[0-9a-f]{8}$ ]]
+          staging=$(mktemp -d "$RUNNER_TEMP/windscribe-dnf.XXXXXX")
+          trap 'rm -rf "$staging"' EXIT
+          gh release download "$release" --pattern '*.rpm' --pattern SHA256SUMS --dir "$staging"
+          (cd "$staging" && sha256sum -c --ignore-missing SHA256SUMS)
+
+          docker build -t ws-dnf -f docker/Dockerfile.dnf docker
+          docker run --rm --network none --user "$(id -u):$(id -g)" -e HOME=/tmp -e APT_SIGNING_KEY \
+            -v "$GITHUB_WORKSPACE:/src:ro" -v "$staging:/repo" ws-dnf \
+            /src/scripts/dnf-repo.sh make-metadata /repo "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/download/$release/"
+          unset APT_SIGNING_KEY
+
+          # Keep only repository metadata in Git. DNF downloads the signed RPM from the release.
+          if git ls-remote --exit-code --heads origin refs/heads/dnf-repo; then
+            git fetch origin refs/heads/dnf-repo
+            git switch --detach FETCH_HEAD
+          elif [ "$?" -eq 2 ]; then
+            git switch --orphan dnf-repo
+          else
+            exit 1
+          fi
+          mkdir -p x86_64/repodata
+          cp -a "$staging/repodata/." x86_64/repodata/
+          git add x86_64/repodata
+          latest=$(gh release view --json tagName --jq .tagName)
+          if [ "$latest" != "$release" ]; then
+            echo "::error::The latest release changed while generating DNF metadata. Rerun this workflow."
+            exit 1
+          fi
+          if git diff --cached --quiet; then
+            echo "DNF metadata is already current."
+            exit 0
+          fi
+          git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+            commit -m "Publish DNF repository metadata for $release"
+          git push origin HEAD:refs/heads/dnf-repo

@@ -1,0 +1,2 @@
+FROM registry.fedoraproject.org/fedora:43
+RUN dnf -y --setopt=install_weak_deps=False install createrepo_c gnupg2 rpm-sign && dnf clean all

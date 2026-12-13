@@ -1,13 +1,13 @@
 #!/bin/bash
-# Reproduces the custom Windscribe IKEv2 .deb from a fresh upstream checkout, then runs the unit tests and
-# the sealed IKEv2 leak/safety tests. Meant for a CI runner with Docker (e.g. GitHub Actions ubuntu-latest).
+# Builds the custom Windscribe IKEv2 packages from a fresh upstream checkout and tests them.
+# Meant for a CI runner with Docker (e.g. GitHub Actions ubuntu-latest).
 #
 #   scripts/ci-build.sh [UPSTREAM_TAG]        default tag: v2.26.5 (the base the patches were made on)
 #
 # Environment:
 #   WORKSPACE   where to check out and build (default: ./work). ~25 GB free space recommended.
 #
-# Output: $WORKSPACE/out/windscribe_<version>_amd64.deb (+ SHA256SUMS), logs in $WORKSPACE/logs/.
+# Output: $WORKSPACE/out/ contains the .deb, .rpm and SHA256SUMS. Logs are in $WORKSPACE/logs/.
 set -euo pipefail
 
 TAG="${1:-v2.26.5}"
@@ -15,6 +15,8 @@ EXPORT="$(cd "$(dirname "$0")/.." && pwd)"
 W="$(mkdir -p "${WORKSPACE:-$PWD/work}" && cd "${WORKSPACE:-$PWD/work}" && pwd)"
 LOGS="$W/logs"
 mkdir -p "$LOGS" "$W/out" "$W/testbin" "$W/.dockerhome"
+PACKAGES=$(mktemp -d "$W/packages.XXXXXX")
+trap 'rm -rf "$PACKAGES"' EXIT
 
 step() { echo; echo "==> $*"; }
 
@@ -56,8 +58,7 @@ step "Build (build_all --dev-mode --build-tests)"
 inb "cd $W/Desktop-App/tools && ./build_all --dev-mode --build-tests" > "$LOGS/05-build.log" 2>&1
 DEB=$(ls "$W"/Desktop-App/build-exe/windscribe_*_amd64.deb | head -1)
 VER=$(dpkg-deb -f "$DEB" Version)
-cp "$DEB" "$W/out/windscribe_${VER}_amd64.deb"
-(cd "$W/out" && sha256sum ./*.deb > SHA256SUMS && cat SHA256SUMS)
+cp "$DEB" "$PACKAGES/windscribe_${VER}_amd64.deb"
 
 T="$W/Desktop-App/tools/linux-ikev2-tests"
 
@@ -91,4 +92,50 @@ for img in host jammy; do
         rc=1
     fi
 done
-exit $rc
+if [ "$rc" -ne 0 ]; then
+    exit "$rc"
+fi
+
+step "Build the Fedora RPM"
+docker build --network host -t ws-fedora-rpm -f "$EXPORT/docker/Dockerfile.fedora-rpm" "$EXPORT/docker" \
+    > "$LOGS/10-fedora-build-image.log" 2>&1
+docker run --rm --network none --user "$(id -u):$(id -g)" -e HOME=/tmp \
+    -v "$EXPORT:/src:ro" -v "$PACKAGES:/packages" ws-fedora-rpm \
+    /src/scripts/build-fedora-rpm.sh "/packages/windscribe_${VER}_amd64.deb" /packages \
+    > "$LOGS/11-fedora-rpm.log" 2>&1
+
+step "Fedora RPM installation and sealed IKEv2 tests"
+for fedora in 43 44; do
+    docker build --network host -t "ws-fedora-test:$fedora" --build-arg "FEDORA_VERSION=$fedora" \
+        --build-context "packages=$PACKAGES" -f "$EXPORT/docker/Dockerfile.fedora-test" "$EXPORT/docker" \
+        > "$LOGS/12-fedora-$fedora-install.log" 2>&1
+    if docker run --rm --network none --cap-add NET_ADMIN --cap-add SYS_ADMIN \
+           -v "$W/testbin:/t:ro" -v "$T:/it:ro" "ws-fedora-test:$fedora" bash -ec '
+               rpm -V windscribe
+               test -x /usr/sbin/charon-systemd
+               systemctl is-enabled --quiet windscribe-helper.service
+               for bin in Windscribe helper windscribe-cli windscribeopenvpn windscribewstunnel; do
+                   libraries=$(ldd "/opt/windscribe/$bin")
+                   if [[ "$libraries" == *"not found"* ]]; then
+                       printf "%s\n%s\n" "$bin" "$libraries" >&2
+                       exit 1
+                   fi
+               done
+               bash /it/run_controller_itest.sh
+               rpm -e windscribe
+               test ! -e /usr/bin/windscribe-cli
+           ' </dev/null > "$LOGS/13-fedora-$fedora-itest.log" 2>&1; then
+        echo "Fedora $fedora: $(grep -c 'ITEST .* PASSED' "$LOGS/13-fedora-$fedora-itest.log") scenarios passed"
+    else
+        echo "Fedora $fedora: FAILED"
+        tail -60 "$LOGS/13-fedora-$fedora-itest.log"
+        rc=1
+    fi
+done
+if [ "$rc" -ne 0 ]; then
+    exit "$rc"
+fi
+
+(cd "$PACKAGES" && sha256sum ./*.deb ./*.rpm > SHA256SUMS && cat SHA256SUMS)
+rm -f "$W/out/"windscribe_*_amd64.deb "$W/out/"windscribe-*-1.ikev2.*.x86_64.rpm
+mv "$PACKAGES/"* "$W/out/"

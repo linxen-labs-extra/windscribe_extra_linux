@@ -3,7 +3,7 @@
 [![Build](https://github.com/linxen-labs-extra/windscribe_extra_linux/actions/workflows/build.yml/badge.svg)](https://github.com/linxen-labs-extra/windscribe_extra_linux/actions/workflows/build.yml)
 [![Latest release](https://img.shields.io/github/v/release/linxen-labs-extra/windscribe_extra_linux?label=release)](https://github.com/linxen-labs-extra/windscribe_extra_linux/releases/latest)
 [![License: GPL v2](https://img.shields.io/badge/license-GPL--2.0-blue.svg)](LICENSE)
-![Platform](https://img.shields.io/badge/platform-Linux%20amd64%20(.deb)-lightgrey)
+![Platform](https://img.shields.io/badge/platform-Linux%20x86__64%20(.deb%20%7C%20.rpm)-lightgrey)
 
 An unofficial build of the [Windscribe desktop app](https://github.com/Windscribe/Desktop-App) for Linux
 that adds the **IKEv2** protocol and **Terminate Sockets**, which the official Linux app does not offer. IKEv2 shows up in the
@@ -48,13 +48,13 @@ before it is published.
 
 ## Requirements
 
-- A Debian-based distribution on **amd64** (built and tested for Ubuntu 22.04 and newer).
-- **strongSwan** packages. You don't need to install them yourself: `apt` installs them along with the package.
+- An **x86_64** system running Debian, Ubuntu 22.04 or newer, or Fedora Workstation 43 or 44.
+- **strongSwan** packages, installed automatically by `apt` or `dnf`.
 - A Windscribe account.
 
 ## Installation
 
-### With apt (recommended)
+### Debian and Ubuntu with apt
 
 Adds this project as an apt repository, so `sudo apt upgrade` keeps the IKEv2 build up to date and
 never swaps it for the official package:
@@ -65,7 +65,7 @@ curl -fsSL https://raw.githubusercontent.com/linxen-labs-extra/windscribe_extra_
 
 See [docs/APT.md](docs/APT.md) for what this changes and how to do it by hand.
 
-### Manually
+### Debian and Ubuntu with a downloaded package
 
 1. Download the `.deb` and `SHA256SUMS` from the [latest release](../../releases/latest).
 2. Check the download (optional, recommended):
@@ -79,6 +79,19 @@ See [docs/APT.md](docs/APT.md) for what this changes and how to do it by hand.
    ```
    This replaces the official Windscribe app if it is installed. Your settings are kept.
 
+### Fedora with DNF
+
+Download the `.x86_64.rpm` and `SHA256SUMS` from the [latest release](../../releases/latest). From the
+download directory, verify the checksum and install the RPM.
+
+```bash
+sha256sum -c SHA256SUMS --ignore-missing
+sudo dnf install ./windscribe-*-1.ikev2.*.x86_64.rpm
+```
+
+DNF installs Fedora's `strongswan` package. Windscribe starts its own private strongSwan daemon.
+If the official app is installed, the RPM replaces it and keeps your desktop settings.
+
 ## Usage
 
 Open Windscribe, go to **Preferences → Connection**, set **Connection Mode** to **Manual**, choose
@@ -90,8 +103,8 @@ If a connection fails, the logs are in `/var/log/windscribe/helper.log` and `/ru
 ## Updating
 
 New Windscribe versions are picked up automatically (see [How it works](#how-it-works)). With the apt
-repository, `sudo apt update && sudo apt upgrade` installs them. Otherwise install each new release
-the same way as above.
+repository, `sudo apt update && sudo apt upgrade` installs them. For Fedora and manual Debian
+installs, download each new release and install it the same way as above.
 
 > [!WARNING]
 > If the app offers to install an official Windscribe update, decline it. The official package would
@@ -107,10 +120,14 @@ lower than this build's (for example `2.26.4` versus `2.26.4-ikev2.6`). Your set
 sudo apt install --allow-downgrades ./windscribe_<version>_amd64.deb
 ```
 
+On Fedora, download the official `.rpm` and close Windscribe. If the official package is the same app
+version or older, use `sudo dnf downgrade ./windscribe_<version>_amd64_fedora.rpm`. For a newer
+official version, use `sudo dnf install ./windscribe_<version>_amd64_fedora.rpm`.
+
 ## How it works
 
 ```
-Windscribe/Desktop-App (official tag)  ──►  + patches/*.patch  ──►  build .deb  ──►  unit + sealed leak tests  ──►  GitHub release
+Windscribe source + patches  ──►  app build  ──►  .deb and Fedora .rpm  ──►  tests  ──►  GitHub release
 ```
 
 A [GitHub Actions workflow](.github/workflows/build.yml) runs every day. When Windscribe tags a new
@@ -118,9 +135,9 @@ version, it:
 
 1. checks out the official source for that version,
 2. applies the patches in [`patches/`](patches) with `git am`,
-3. builds the `.deb` in the upstream build container,
-4. runs the unit tests and the leak and safety tests, all in containers with networking turned off,
-5. publishes a release, only if every step passed.
+3. builds the `.deb` in the upstream build container and runs the unit and sealed leak tests,
+4. packages the same binaries as a Fedora RPM and tests DNF installation and sealed IKEv2 on Fedora,
+5. publishes both packages after all checks pass.
 
 If the patches no longer apply to a new Windscribe version, or a test fails, nothing is published and
 an issue labelled [`build-failure`](../../issues?q=label%3Abuild-failure) is opened instead. Existing
@@ -136,7 +153,8 @@ The app, not strongSwan, owns routes and DNS. See [docs/ARCHITECTURE.md](docs/AR
 |---|---|
 | [`patches/`](patches) | The changes on top of the official source, as `git format-patch` files applied in order |
 | [`scripts/ci-build.sh`](scripts/ci-build.sh) | Builds and tests everything from a fresh official checkout |
-| [`docker/`](docker) | Build container overlay and the two sealed test containers (strongSwan 6.0 and 5.9) |
+| [`docker/`](docker) | Build container overlays and sealed test images |
+| [`rpm/`](rpm) | Fedora RPM dependencies, files, and systemd integration |
 | [`tests/`](tests) | Reference copy of the test harness (the patches add the same files under `tools/linux-ikev2-tests/`) |
 | [`apt/`](apt) | apt repository setup script, signing key and pin |
 | [`docs/`](docs) | [Architecture](docs/ARCHITECTURE.md), [building](docs/BUILDING.md), [releasing](docs/RELEASING.md) and [apt](docs/APT.md) |
@@ -153,7 +171,7 @@ cd windscribe_extra_linux
 WORKSPACE=$PWD/work ./scripts/ci-build.sh v2.26.5
 ```
 
-The package lands in `work/out/`. Exact versions, steps and caveats are in [docs/BUILDING.md](docs/BUILDING.md).
+The packages land in `work/out/`. Exact versions, steps and caveats are in [docs/BUILDING.md](docs/BUILDING.md).
 
 ## Contributing
 

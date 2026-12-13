@@ -15,7 +15,7 @@ the files in [`patches/`](patches).
 ## Reporting bugs
 
 Open an [issue](../../issues/new/choose) using the bug report form. Include the package version
-(`dpkg-query -W windscribe`), your distribution, and the relevant lines from
+(`dpkg-query -W windscribe` on Debian or Ubuntu, `rpm -q windscribe` on Fedora), your distribution, and the relevant lines from
 `/var/log/windscribe/helper.log` and `/run/charon.windscribe.log`. Remove your username, IP addresses
 and anything else personal before posting.
 

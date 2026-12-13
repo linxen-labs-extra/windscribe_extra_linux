@@ -7,6 +7,8 @@ All notable changes to this project are documented here. The format follows
 ## Unreleased
 
 ### Added
+- **Fedora RPM.** Install the x86_64 build on Fedora Workstation 43 or 44 with DNF, including Fedora's
+  strongSwan package. The RPM uses the same IKEv2 and Terminate Sockets binaries as the Debian build.
 - **apt repository.** Each release is also a signed apt repository, so the build can be installed and
   updated with `apt`. A pin keeps the official package from replacing it. See [docs/APT.md](docs/APT.md).
 

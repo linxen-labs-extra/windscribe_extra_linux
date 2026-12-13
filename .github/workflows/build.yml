@@ -1,7 +1,7 @@
 name: Build Windscribe with IKEv2
 
 # Once a day: look for a new official Windscribe release, put the IKEv2 patches on top of it,
-# build the .deb, run the unit tests and the sealed leak tests, and publish it as a release of
+# build the .deb and Fedora RPM, run the unit tests and the sealed leak tests, and publish a release of
 # this repository. Nothing is published unless every step passes.
 
 on:
@@ -60,12 +60,22 @@ jobs:
                     | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -1)
               source="newest version tag in the Windscribe repository"
             fi
+            # Upstream's latest GitHub release can lag the version we already ship. Rebuild
+            # that version when adding a package format or updating the patches.
+            if published=$(gh release view --json tagName --jq .tagName 2>/dev/null) &&
+                [[ "$published" =~ ^ikev2-([0-9]+\.[0-9]+\.[0-9]+)-p[0-9a-f]+$ ]]; then
+              previous="v${BASH_REMATCH[1]}"
+              if [ "$previous" != "$tag" ] && [ "$(printf '%s\n' "$tag" "$previous" | sort -V | tail -1)" = "$previous" ]; then
+                tag="$previous"
+                source="version of our latest release"
+              fi
+            fi
           fi
           if ! [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
             echo "::error::Unexpected Windscribe tag '$tag'"; exit 1
           fi
           # The release name changes when either the Windscribe version or our patches change.
-          phash=$(cat patches/*.patch docker/* scripts/ci-build.sh | sha256sum | cut -c1-8)
+          phash=$(cat patches/*.patch docker/* scripts/ci-build.sh scripts/build-fedora-rpm.sh rpm/windscribe.spec | sha256sum | cut -c1-8)
           release="ikev2-${tag#v}-p${phash}"
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
           echo "release=$release" >> "$GITHUB_OUTPUT"
@@ -170,7 +180,7 @@ jobs:
             vcpkg-${{ needs.check.outputs.tag }}-
             vcpkg-
 
-      - name: Build the .deb and run all tests
+      - name: Build the .deb and Fedora RPM and run all tests
         run: |
           set -o pipefail
           WORKSPACE="$GITHUB_WORKSPACE/work" ./scripts/ci-build.sh "${{ needs.check.outputs.tag }}" 2>&1 | tee summary.txt
@@ -197,23 +207,37 @@ jobs:
           SOURCE: ${{ needs.check.outputs.source }}
         run: |
           set -euo pipefail
-          deb=$(ls work/out/windscribe_*_amd64.deb | head -1)
+          shopt -s nullglob
+          debs=(work/out/windscribe_*_amd64.deb)
+          rpms=(work/out/windscribe-*.x86_64.rpm)
+          if [ "${#debs[@]}" -ne 1 ] || [ "${#rpms[@]}" -ne 1 ]; then
+            echo "Expected one Debian package and one Fedora package" >&2
+            exit 1
+          fi
+          deb=${debs[0]}
+          rpm=${rpms[0]}
           name=$(basename "$deb")
+          rpm_name=$(basename "$rpm")
           ver=$(dpkg-deb -f "$deb" Version)
           {
             echo "Windscribe **$ver** with IKEv2, built from Windscribe $TAG ($SOURCE)."
             echo
-            echo "**Install:** download \`$name\` below, then run:"
+            echo "**Debian and Ubuntu:** download \`$name\` below, then run:"
             echo '```'
             echo "sudo apt install ~/Downloads/$name"
             echo '```'
             echo "Or let apt install it and keep it updated: [docs/APT.md](${{ github.server_url }}/${{ github.repository }}/blob/main/docs/APT.md)."
+            echo
+            echo "**Fedora Workstation (x86_64):** download \`$rpm_name\` below, then run:"
+            echo '```'
+            echo "sudo dnf install ~/Downloads/$rpm_name"
+            echo '```'
             echo "If the app offers to install an official update, decline it: it would remove IKEv2."
             echo
             echo "What changed: see the [changelog](${{ github.server_url }}/${{ github.repository }}/blob/${{ github.sha }}/CHANGELOG.md)."
             echo "This is an unofficial build, not affiliated with Windscribe Limited."
             echo
-            echo "**Tests (all run sealed off from any network):**"
+            echo "**Tests (unit and leak tests run with networking disabled):**"
             grep -E 'unit tests:|scenarios passed' summary.txt | sed 's/^/- /' || true
             echo
             echo "**Verify the download:** \`sha256sum -c SHA256SUMS --ignore-missing\`"
@@ -222,10 +246,10 @@ jobs:
             echo '```'; cat work/out/SHA256SUMS; echo '```'
           } > notes.md
           if gh release view "$RELEASE" > /dev/null 2>&1; then
-            gh release upload "$RELEASE" "$deb" work/out/SHA256SUMS --clobber
+            gh release upload "$RELEASE" "$deb" "$rpm" work/out/SHA256SUMS --clobber
             gh release edit "$RELEASE" --notes-file notes.md --latest
           else
-            gh release create "$RELEASE" "$deb" work/out/SHA256SUMS --title "Windscribe $ver (IKEv2)" \
+            gh release create "$RELEASE" "$deb" "$rpm" work/out/SHA256SUMS --title "Windscribe $ver (IKEv2)" \
               --notes-file notes.md --latest --target "${{ github.sha }}"
           fi
           # A successful build closes any open failure report for the same build.
